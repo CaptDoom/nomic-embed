@@ -1,0 +1,51 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+body{margin:0;font:14px Arial,sans-serif;color:var(--text,#222);background:var(--bg,#fff)}
+#list{max-height:330px;overflow:auto} .letter{padding:13px;border-bottom:1px solid #8885;cursor:pointer;user-select:none}
+.letter:hover,.letter:focus{background:#8882;outline:2px solid #648cff}.letter.active{background:#648cff33}
+#menu{position:fixed;z-index:5;background:var(--bg,#fff);color:var(--text,#222);border:1px solid #888;border-radius:6px;padding:12px;box-shadow:0 3px 12px #0004;max-width:85%;max-height:240px;overflow:auto}
+#menu div{padding:4px;overflow-wrap:anywhere}button{cursor:pointer;margin-top:8px}
+#menu button{display:block;width:100%;text-align:left;padding:8px;border:0;background:transparent;color:inherit}#menu button:hover{background:#648cff33}
+dialog{color:var(--text,#222);background:var(--bg,#fff);border:1px solid #888;border-radius:8px;width:360px;max-width:85%;max-height:80%;overflow:auto}dialog::backdrop{background:#0005}dialog div{padding:5px;overflow-wrap:anywhere}
+</style></head><body><div id="list" role="list" aria-label="Letters"></div><div id="menu" hidden role="dialog" aria-label="Letter details"></div>
+<script>
+const list=document.getElementById('list'),menu=document.getElementById('menu');
+menu.setAttribute('role','menu');menu.setAttribute('aria-label','Letter actions');
+const properties=document.createElement('dialog');properties.setAttribute('aria-label','Letter properties');document.body.append(properties);
+let selected=null;
+let recipients=null;
+function action(row,name,extra={}){menu.hidden=true;send('streamlit:setComponentValue',{value:{action:name,key:row.key,event_id:Date.now()+'-'+Math.random(),...extra},dataType:'json'})}
+function send(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
+function openLetter(row){selected=row.key;menu.hidden=true;for(const el of list.children)el.classList.toggle('active',el.dataset.key===selected);send('streamlit:setComponentValue',{value:row.key,dataType:'json'})}
+function details(event,row){
+ event.preventDefault();menu.replaceChildren();
+ const del=document.createElement('button');del.textContent='Delete';del.setAttribute('role','menuitem');del.onclick=()=>{menu.hidden=true;send('streamlit:setComponentValue',{value:{action:'delete',key:row.key},dataType:'json'})};menu.append(del);
+ const prop=document.createElement('button');prop.textContent='Properties';prop.setAttribute('role','menuitem');prop.onclick=()=>showProperties(row);menu.append(prop);
+ if(recipients!==null){
+ const sendTo=document.createElement('button');sendTo.textContent='Send to ▸';sendTo.setAttribute('role','menuitem');menu.append(sendTo);
+ const submenu=document.createElement('div');submenu.hidden=true;submenu.style.borderLeft='2px solid #648cff';submenu.style.marginLeft='18px';menu.append(submenu);
+ sendTo.onclick=()=>{submenu.hidden=!submenu.hidden};
+ if(!recipients.length)submenu.textContent='No other active users available';
+ for(const user of recipients){const button=document.createElement('button');button.textContent=user.label;button.onclick=()=>action(row,'send',{recipient_id:user.user_id});submenu.append(button)}
+ const summary=document.createElement('button');summary.textContent='Summarize letter';summary.setAttribute('role','menuitem');summary.onclick=()=>action(row,'summarize');menu.append(summary);
+ }
+ menu.hidden=false;menu.style.left=Math.max(0,Math.min(event.clientX||10,innerWidth-menu.offsetWidth-8))+'px';menu.style.top=Math.max(0,Math.min(event.clientY||10,innerHeight-menu.offsetHeight-8))+'px';prop.focus();
+}
+function showProperties(row){
+ menu.hidden=true;properties.replaceChildren();const title=document.createElement('h3');title.textContent='Letter Properties';properties.append(title);
+ const fields=[['Subject','subject'],['Letter number','letter_no'],['Letter date','date'],['From user','from_user'],['To user','to_user'],['Sent at','sent_at'],['Saved at','saved_at']];
+ for(const [label,key] of fields){const line=document.createElement('div');line.textContent=label+': '+(row[key]||'Not available');properties.append(line)}
+ const close=document.createElement('button');close.textContent='Close';close.onclick=()=>properties.close();properties.append(close);properties.showModal();
+}
+document.addEventListener('click',e=>{if(!menu.contains(e.target))menu.hidden=true});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')menu.hidden=true});
+window.addEventListener('message',event=>{
+ if(event.source!==window.parent||event.data.type!=='streamlit:render')return;
+ const {args,theme}=event.data;recipients=args.recipients??null;if(theme){document.body.style.setProperty('--bg',theme.backgroundColor);document.body.style.setProperty('--text',theme.textColor)}
+ list.replaceChildren();menu.hidden=true;
+ for(const row of args.rows){const el=document.createElement('div');el.className='letter';el.classList.toggle('active',row.key===selected);el.dataset.key=row.key;el.tabIndex=0;el.setAttribute('role','listitem');el.textContent=row.subject||'No subject';el.title='Double-click to read. Right-click for details.';el.ondblclick=()=>openLetter(row);el.oncontextmenu=e=>details(e,row);el.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();openLetter(row)}if(e.key==='ContextMenu'||(e.shiftKey&&e.key==='F10'))details(e,row)};list.append(el)}
+ send('streamlit:setFrameHeight',{height:Math.max(280,Math.min(350,list.scrollHeight+10))});
+});
+send('streamlit:componentReady',{apiVersion:1});
+send('streamlit:setFrameHeight',{height:350});
+</script></body></html>
