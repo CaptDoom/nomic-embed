@@ -16,8 +16,9 @@ def render_triage(documents, user_id):
         eid = doc["email_id"]
         item = get_triage(eid)
         if not item:
-            with st.spinner(f"Classifying and drafting: {doc['filename']}"):
-                item = triage_email(eid, user_id)
+            # Classify only; the AI draft is created on demand so the page opens fast.
+            with st.spinner(f"Classifying: {doc['filename']}"):
+                item = triage_email(eid, user_id, draft=False)
         suggested = item.get("suggested_branch") or item["branch"]
         confirmed = item.get("confirmed_branch")
         tag = f"{suggested} Branch" if suggested else "Needs review"
@@ -56,8 +57,10 @@ def render_triage(documents, user_id):
                 format_func=lambda i: users[i]["label"], key=f"triage_to_{eid}")
             if item["draft_error"]:
                 st.warning(item["draft_error"])
-            if st.button("Regenerate draft", key=f"triage_retry_{eid}"):
-                triage_email(eid, user_id, redraft=True)
+            if st.button("Regenerate draft" if item["draft"] else "Generate draft",
+                         key=f"triage_retry_{eid}"):
+                with st.spinner("Creating the AI draft..."):
+                    triage_email(eid, user_id, redraft=True)
                 st.rerun()
             text = st.text_area("Reply draft", item["draft"] or "", height=320, key=f"triage_text_{eid}_{item['updated_at']}")
             if text.strip():

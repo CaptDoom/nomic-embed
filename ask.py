@@ -1,13 +1,11 @@
 """Answer questions using local letter context, ChromaDB, and Ollama."""
 
 import sys
-from pathlib import Path
 
 import requests
 
 from database import get_email_details
 from draft_guard import assemble, clean_sender, filter_body
-from extractor import EmailExtractor
 from search import retrieve
 
 
@@ -46,7 +44,7 @@ def generate_answer(question):
                     {"role": "user", "content": f"Letter context:\n{context}\n\nQuestion: {question}"},
                 ],
             },
-            timeout=180,
+            timeout=(5, 180),
         )
         response.raise_for_status()
     except requests.RequestException as error:
@@ -74,13 +72,8 @@ def generate_reply_report(email_id):
             "Sender or subject was not read reliably. Correct the fields, save, then regenerate."
         )
 
+    # Reuse the stored letter text; never repeat OCR or file extraction for a draft.
     source_text = details["body"]
-    source_path = Path(details.get("source_filepath") or "")
-    if source_path.is_file():
-        try:
-            source_text = EmailExtractor().read_file(str(source_path))
-        except (RuntimeError, KeyError, OSError):
-            pass
 
     system_prompt = (
         "Write the body of a short official reply to the letter supplied. "
@@ -96,13 +89,14 @@ def generate_reply_report(email_id):
             json={
                 "model": CHAT_MODEL,
                 "stream": False,
+                "keep_alive": "10m",
                 "options": {"temperature": 0},
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": source_text[:16000]},
                 ],
             },
-            timeout=180,
+            timeout=(5, 180),
         )
         response.raise_for_status()
     except requests.RequestException as error:

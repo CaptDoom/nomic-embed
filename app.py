@@ -17,6 +17,7 @@ def _ingest_extracted_documents(emails):
     parser = MetadataExtractor()
     reference_pairs = []
     processed_documents = []
+    new_letter_nos = []
 
     for email in emails:
         print("=" * 60)
@@ -30,13 +31,15 @@ def _ingest_extracted_documents(emails):
                 "email_id": email_id,
                 "filename": email["filename"],
             })
+            if metadata.get("letter_no"):
+                new_letter_nos.append(metadata["letter_no"])
             for reference_no in metadata.get("reference_nos", []):
                 reference_pairs.append((email_id, reference_no))
 
-    # Old letters may refer to a target that is uploaded only now. Refreshing
-    # references from stored text is inexpensive and avoids reopening files,
-    # rerunning OCR, or regenerating embeddings.
-    for stored in list_email_reference_texts():
+    # Old letters may refer to a target that is uploaded only now. Scan only
+    # stored bodies that mention a newly added letter number; avoid reopening
+    # files, rerunning OCR, or regenerating embeddings.
+    for stored in list_email_reference_texts(new_letter_nos):
         for reference_no in parser.extract_references(
             stored["body"],
             stored["letter_no"],

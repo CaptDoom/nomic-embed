@@ -10,7 +10,6 @@ import streamlit.components.v1 as components
 
 from app import ingest_email_files
 from ask import generate_reply_report
-from ai_summary import summarise_letter, VERSION as SUMMARY_VERSION
 from summary_display import summary_for_display
 from search import search_letters
 from auth import (
@@ -25,20 +24,14 @@ from database import (
     create_database,
     get_email_details,
     get_reference_chain_by_letter_no,
-    list_emails,
     find_saved_uploads,
-    search_emails_by_subject,
 )
 from embeddings import build_embeddings
 from pdf_ocr import is_pdf_encrypted, make_pdf_searchable, searchable_path
 from reply_document import build_reply_docx
 from triage_ui import render_triage
 from draft_editor import render_draft_editor
-from workflow import (
-    distribute_saved_email,
-    list_active_users,
-    route_uploaded_email,
-)
+from workflow import route_uploaded_email
 from workflow_ui import render_file_tracking
 from presence import heartbeat, logout
 from presence_ui import render_profile, render_activity
@@ -420,54 +413,6 @@ def filter_saved_letters(letters, query):
                         (letter.get("letter_no") or "")).casefold() for term in terms)
     ]
 
-
-def render_saved_letter_sender(saved_letter):
-    """Send only the letter selected in Explore, without a second selector."""
-    st.markdown("### Send a letter from the saved database")
-    st.caption(f"Selected: {saved_letter['letter_no']} — {saved_letter['subject'] or 'No subject'}")
-    saved_recipients = list_active_users(
-        exclude_user_id=st.session_state["authenticated_user_id"]
-    )
-    if saved_recipients:
-        st.caption(
-            "Press an appointment once to send the letter immediately. "
-            "Press additional appointments to send them independent copies."
-        )
-        saved_recipient_columns = st.columns(min(3, len(saved_recipients)))
-        for index, recipient in enumerate(saved_recipients):
-            if saved_recipient_columns[
-                index % len(saved_recipient_columns)
-            ].button(
-                (
-                    f"{recipient['appointment']}\n\n"
-                    f"{recipient['display_name']} · {recipient['section']}"
-                ),
-                key=(
-                    f"send_saved_{saved_letter['email_id']}_"
-                    f"{recipient['user_id']}"
-                ),
-                use_container_width=True,
-            ):
-                try:
-                    sent, skipped = distribute_saved_email(
-                        saved_letter["email_id"],
-                        st.session_state["authenticated_user_id"],
-                        [recipient["user_id"]],
-                    )
-                    if sent:
-                        st.success(
-                            f"Letter sent to {recipient['appointment']} "
-                            f"({recipient['display_name']}) as file "
-                            f"#{sent[0]['case_id']}."
-                        )
-                    elif skipped:
-                        st.warning(
-                            "This letter has already been sent to that appointment."
-                        )
-                except Exception as error:
-                    st.error(str(error))
-    else:
-        st.warning("No other active appointment account is available.")
 
 
 def render_workspace():
