@@ -105,6 +105,8 @@ class DakTriage(Base):
 
     email_id = Column(Integer, ForeignKey("emails.email_id", ondelete="CASCADE"), primary_key=True)
     branch = Column(String(1))
+    suggested_branch = Column(String(1))
+    confirmed_branch = Column(String(1))
     confidence = Column(String(10))
     reasons = Column(Text)
     received_from = Column(Text)

@@ -18,7 +18,11 @@ def render_triage(documents, user_id):
         if not item:
             with st.spinner(f"Classifying and drafting: {doc['filename']}"):
                 item = triage_email(eid, user_id)
-        tag = f"{item['branch']} Branch" if item["branch"] else "Needs review"
+        suggested = item.get("suggested_branch") or item["branch"]
+        confirmed = item.get("confirmed_branch")
+        tag = f"{suggested} Branch" if suggested else "Needs review"
+        if confirmed:
+            tag += f" (confirmed {confirmed})"
         with st.expander(f"[{tag}] {doc['subject']} - {doc['letter_no']}", expanded=True):
             st.text(f"Received from : {item['received_from']}\n"
                     f"Addressed to  : {item['addressed_to']}\n"
@@ -42,13 +46,13 @@ def render_triage(documents, user_id):
             codes = list(rules)
             branch = st.selectbox(
                 "Branch", codes,
-                index=codes.index(item["branch"]) if item["branch"] else None,
+                index=codes.index(suggested) if suggested else None,
                 format_func=lambda c: rules[c]["name"], key=f"triage_branch_{eid}")
             ids = list(users)
-            suggested = item["suggested_user_id"]
-            recipient = st.selectbox(
-                "Mark to", ids,
-                index=ids.index(suggested) if suggested in ids else None,
+            suggested_user = item["suggested_user_id"]
+            recipients = st.multiselect(
+                "Mark to (one or more accounts)", ids,
+                default=[suggested_user] if suggested_user in ids else [],
                 format_func=lambda i: users[i]["label"], key=f"triage_to_{eid}")
             if item["draft_error"]:
                 st.warning(item["draft_error"])
@@ -60,9 +64,9 @@ def render_triage(documents, user_id):
                 st.download_button("Download Word draft", build_reply_docx(text),
                                    file_name=doc["reply_download_name"], key=f"triage_docx_{eid}")
             if st.button("Confirm and send", key=f"triage_send_{eid}",
-                         disabled=not (branch and recipient)):
+                         disabled=not (branch and recipients)):
                 try:
-                    case_id = confirm_and_send(eid, user_id, recipient, branch, text)
-                    st.success(f"Sent as file #{case_id}.")
+                    case_ids = confirm_and_send(eid, user_id, recipients, branch, text)
+                    st.success("Sent as file(s) #" + ", #".join(str(c) for c in case_ids) + ".")
                 except (ValueError, PermissionError) as error:
                     st.error(str(error))

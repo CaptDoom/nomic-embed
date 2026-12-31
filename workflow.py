@@ -12,7 +12,7 @@ import requests
 from ask import CHAT_MODEL, OLLAMA_CHAT_URL
 from database import get_email_details, get_session
 from models import (
-    Acknowledgement, CaseReceipt, DigitalSignature, DispatchRecord, FileAction,
+    Acknowledgement, CaseReceipt, DigitalSignature, DispatchRecord, Email, FileAction,
     FileCase, FileDraft, FileNote, User,
 )
 
@@ -159,71 +159,77 @@ def create_case(receipt_no, subject, description, source_type, creator_user_id, 
         session.close()
 
 
+def _route_in_session(session, email_id, creator_user_id, holder_user_id):
+    """Create and route one electronic file inside an open transaction."""
+    existing = (
+        session.query(FileCase)
+        .join(FileAction, FileAction.case_id == FileCase.case_id)
+        .filter(
+            FileCase.email_id == email_id,
+            FileAction.action == "CREATE",
+            FileAction.to_user_id == holder_user_id,
+        )
+        .first()
+    )
+    if existing:
+        raise ValueError(
+            "This letter has already been sent to that appointment."
+        )
+
+    email = session.get(Email, email_id)
+    if not email:
+        raise ValueError("The uploaded letter could not be found.")
+
+    receipt_no = (email.letter_no or f"DAAK-{email_id}").strip()
+    if session.query(FileCase).filter(FileCase.receipt_no == receipt_no).first():
+        receipt_no = f"{receipt_no}-{email_id}-{holder_user_id}"
+    base_receipt = receipt_no
+    suffix = 2
+    while session.query(FileCase.case_id).filter(FileCase.receipt_no == receipt_no).first():
+        receipt_no = f"{base_receipt}-{suffix}"
+        suffix += 1
+
+    case = FileCase(
+        receipt_no=receipt_no,
+        email_id=email_id,
+        subject=(email.subject or "No subject").strip(),
+        description=(
+            f"Uploaded letter {email.letter_no or receipt_no}"
+            + (f" dated {email.date}" if email.date else "")
+        ),
+        source_type="Upload",
+        status="MARKED" if holder_user_id != creator_user_id else "RECEIVED",
+        created_by_user_id=creator_user_id,
+        current_holder_user_id=holder_user_id,
+    )
+    session.add(case)
+    session.flush()
+    case.computer_no = f"COMP-{case.case_id:06d}"
+    case.file_no = f"FILE-{case.case_id:06d}"
+    session.add(CaseReceipt(
+        case_id=case.case_id, email_id=email_id,
+        attached_by_user_id=creator_user_id, page_no=1,
+    ))
+    session.add(FileAction(
+        case_id=case.case_id,
+        actor_user_id=creator_user_id,
+        from_user_id=creator_user_id,
+        to_user_id=holder_user_id,
+        action="CREATE",
+        remarks="Uploaded letter sent from the Upload letters section.",
+    ))
+    return case.case_id
+
+
 def route_uploaded_email(email_id, creator_user_id, holder_user_id):
     """Create one electronic file for an upload and route it to an account."""
     session = get_session()
     try:
         # Serialize duplicate checks and insertion across simultaneous SQLite writers.
         session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        existing = (
-            session.query(FileCase)
-            .join(FileAction, FileAction.case_id == FileCase.case_id)
-            .filter(
-                FileCase.email_id == email_id,
-                FileAction.action == "CREATE",
-                FileAction.to_user_id == holder_user_id,
-            )
-            .first()
-        )
-        if existing:
-            raise ValueError(
-                "This letter has already been sent to that appointment."
-            )
-
-        email = get_email_details(email_id)
-        if not email:
-            raise ValueError("The uploaded letter could not be found.")
-
-        receipt_no = (email.get("letter_no") or f"DAAK-{email_id}").strip()
-        if session.query(FileCase).filter(FileCase.receipt_no == receipt_no).first():
-            receipt_no = f"{receipt_no}-{email_id}-{holder_user_id}"
-        base_receipt = receipt_no
-        suffix = 2
-        while session.query(FileCase.case_id).filter(FileCase.receipt_no == receipt_no).first():
-            receipt_no = f"{base_receipt}-{suffix}"
-            suffix += 1
-
-        case = FileCase(
-            receipt_no=receipt_no,
-            email_id=email_id,
-            subject=(email.get("subject") or "No subject").strip(),
-            description=(
-                f"Uploaded letter {email.get('letter_no') or receipt_no}"
-                + (f" dated {email['date']}" if email.get("date") else "")
-            ),
-            source_type="Upload",
-            status="MARKED" if holder_user_id != creator_user_id else "RECEIVED",
-            created_by_user_id=creator_user_id,
-            current_holder_user_id=holder_user_id,
-        )
-        session.add(case)
-        session.flush()
-        case.computer_no = f"COMP-{case.case_id:06d}"
-        case.file_no = f"FILE-{case.case_id:06d}"
-        session.add(CaseReceipt(
-            case_id=case.case_id, email_id=email_id,
-            attached_by_user_id=creator_user_id, page_no=1,
-        ))
-        session.add(FileAction(
-            case_id=case.case_id,
-            actor_user_id=creator_user_id,
-            from_user_id=creator_user_id,
-            to_user_id=holder_user_id,
-            action="CREATE",
-            remarks="Uploaded letter sent from the Upload letters section.",
-        ))
+        case_id = _route_in_session(session, email_id, creator_user_id, holder_user_id)
         session.commit()
-        return case.case_id
+        return case_id
     except Exception:
         session.rollback()
         raise

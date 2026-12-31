@@ -9,6 +9,13 @@ import re
 NUMBER = re.compile(r"\d+(?:st|nd|rd|th)?", re.I)
 MONTH = re.compile(r"\b(?:jan|feb|mar(?!ch(?:ing)?\b)|apr|june?|july?|aug|sep|oct|nov|dec)[a-z]*\b", re.I)
 EXTRA_BLOCK = re.compile(r"^(?:copy[ -]to|to|from|ref(?:erence)?|sub(?:ject)?|signature|encl(?:osures?)?)\b", re.I)
+DECISION = re.compile(
+    r"\b(approv\w*|sanction\w*|accept\w*|authori[sz]\w*|grant\w*|reject\w*|"
+    r"den(?:y|ied|ies)|consent\w*|agree\w*|confirm\w*|nominat\w*|complet\w*|"
+    r"compli(?:ed|es|ance)|issu(?:e|ed|es)|dispatch\w*|forward\w*|submit\w*)\b",
+    re.I,
+)
+CLAIM = re.compile(r"\b(will be|shall be|has been|have been|is being|are being)\b", re.I)
 
 
 NUMBERED = re.compile(r"^\s*\d+(?:\s*\.\s*\d+)*\s*[.)]?\s")
@@ -35,8 +42,18 @@ def _problem(sentence, source):
     for month in MONTH.finditer(sentence):
         if month.group(0)[0].isupper() and month.group(0).lower() not in words:
             return "new date"
+    # Decisions and completions must already be in the letter, in any wording.
+    for claim in CLAIM.findall(sentence):
+        if not all(word in words for word in claim.lower().split()):
+            return "new decision"
+    for word in DECISION.findall(sentence):
+        root = word.lower()[:5]
+        if not any(source_word.startswith(root) for source_word in words):
+            return "new decision"
     # Capitalised words after the first are usually names, units or places.
     for name in re.findall(r"\b[A-Z][A-Za-z]+\b", sentence)[1:]:
+        if name == "I":
+            continue
         if name.lower() not in words and name.rstrip("s").lower() not in words:
             return "new name"
     return None

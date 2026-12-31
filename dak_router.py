@@ -11,7 +11,7 @@ from pathlib import Path
 from database import get_email_details, get_session
 from draft_guard import clean_sender
 from models import DakTriage, Email, FileAction, FileDraft
-from workflow import list_active_users, route_uploaded_email
+from workflow import _route_in_session, list_active_users
 
 RULES_PATH = Path(__file__).with_name("branch_rules.json")
 NOT_IDENTIFIED = "Not identified - check the letter"
@@ -117,7 +117,8 @@ def triage_email(email_id, actor_user_id, draft=True, redraft=False):
             text, error = None, f"Draft not created: {exc}"
     with get_session() as db:
         row = db.get(DakTriage, email_id) or DakTriage(email_id=email_id)
-        row.branch, row.confidence, row.reasons = branch, confidence, "; ".join(reasons)
+        row.branch, row.suggested_branch = branch, branch
+        row.confidence, row.reasons = confidence, "; ".join(reasons)
         row.received_from = originator(details["sender"])
         row.addressed_to = details["receiver"] or NOT_IDENTIFIED
         row.suggested_user_id = user["user_id"] if user else None
@@ -141,18 +142,41 @@ def correct_fields(email_id, sender, letter_no, date, subject):
 
 
 def confirm_and_send(email_id, actor_user_id, recipient_user_id, branch, draft_text):
-    """Mark the letter to the chosen account and attach the reviewed draft."""
+    """Atomically mark a letter to chosen accounts and attach the reviewed draft.
+
+    recipient_user_id may be one account id or a list of ids. Files, drafts,
+    triage confirmation and audit actions are committed together or not at all.
+    """
     if branch not in load_rules():
         raise ValueError("Choose branch A, G or Q before sending.")
-    case_id = route_uploaded_email(email_id, actor_user_id, recipient_user_id)
+    raw = recipient_user_id if isinstance(recipient_user_id, (list, tuple, set)) else [recipient_user_id]
+    recipients = list(dict.fromkeys(int(r) for r in raw if r not in (None, "")))
+    if not recipients:
+        raise ValueError("Choose at least one account to mark the letter to.")
+    if actor_user_id in recipients:
+        raise ValueError("Select accounts other than your own account.")
+    case_ids = []
     with get_session() as db:
-        row = db.get(DakTriage, email_id)
-        if row:
-            row.branch, row.draft = branch, draft_text
-        if (draft_text or "").strip():
-            db.add(FileDraft(case_id=case_id, author_user_id=actor_user_id,
-                             draft_type="Letter", content=draft_text.strip()))
-        db.add(FileAction(case_id=case_id, actor_user_id=actor_user_id,
-                          action="TRIAGE", remarks=f"Confirmed {branch} Branch."))
-        db.commit()
-    return case_id
+        try:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            for recipient in recipients:
+                case_ids.append(_route_in_session(db, email_id, actor_user_id, recipient))
+            row = db.get(DakTriage, email_id) or DakTriage(email_id=email_id)
+            if row.branch and not row.suggested_branch:
+                row.suggested_branch = row.branch
+            row.confirmed_branch = branch
+            if draft_text is not None:
+                row.draft = draft_text
+            db.add(row)
+            if (draft_text or "").strip():
+                for case_id in case_ids:
+                    db.add(FileDraft(case_id=case_id, author_user_id=actor_user_id,
+                                     draft_type="Letter", content=draft_text.strip()))
+            for case_id in case_ids:
+                db.add(FileAction(case_id=case_id, actor_user_id=actor_user_id,
+                                  action="TRIAGE", remarks=f"Confirmed {branch} Branch."))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    return case_ids

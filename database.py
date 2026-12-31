@@ -42,7 +42,12 @@ def create_database():
         with closing(sqlite3.connect(str(DATABASE_PATH))) as source:
             existing = {row[1] for row in source.execute("PRAGMA table_info(users)")}
             email_columns = {row[1] for row in source.execute("PRAGMA table_info(emails)")}
-            if existing and ("office_key" not in existing or "deadline" not in email_columns):
+            triage_columns = {row[1] for row in source.execute("PRAGMA table_info(dak_triage)")}
+            if existing and (
+                "office_key" not in existing
+                or "deadline" not in email_columns
+                or (triage_columns and not {"suggested_branch", "confirmed_branch"} <= triage_columns)
+            ):
                 backup_dir = DATABASE_PATH.parent / "backups"
                 backup_dir.mkdir(exist_ok=True)
                 backup_path = backup_dir / ("before_presence_" + datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f") + ".db")
@@ -122,6 +127,22 @@ def create_database():
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_file_cases_file_no "
             "ON file_cases(file_no)"
         )
+        triage_columns = {
+            row[1]
+            for row in connection.exec_driver_sql("PRAGMA table_info(dak_triage)")
+        }
+        if "suggested_branch" not in triage_columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE dak_triage ADD COLUMN suggested_branch VARCHAR(1)"
+            )
+            connection.exec_driver_sql(
+                "UPDATE dak_triage SET suggested_branch = branch "
+                "WHERE suggested_branch IS NULL"
+            )
+        if "confirmed_branch" not in triage_columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE dak_triage ADD COLUMN confirmed_branch VARCHAR(1)"
+            )
         from search_index import ensure_search_index
         ensure_search_index(connection)
     print("Database created successfully!")
