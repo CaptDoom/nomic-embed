@@ -1,0 +1,421 @@
+diff --git a/branch_rules.json b/branch_rules.json
+new file mode 100644
+index 0000000..4109fbc
+--- /dev/null
++++ b/branch_rules.json
+@@ -0,0 +1,8 @@
++{
++  "A": {"name": "A Branch (Personnel & Administration)",
++        "keywords": ["leave","posting","promotion","discipline","court of inquiry","pay","allowance","pension","medical","welfare","manpower","recruitment","confidential report","acr","honours","award","marriage","grievance","strength return","casualty","documentation","ceremonial","canteen","family accommodation"]},
++  "G": {"name": "G Branch (General Staff: Ops, Int, Training)",
++        "keywords": ["operation","operational","training","exercise","course","cadre","intelligence","security","cyber","signal","communication","firing","range","deployment","reconnaissance","war game","wargame","competition","sports","conference","inspection of training","surveillance"]},
++  "Q": {"name": "Q Branch (Logistics & Supplies)",
++        "keywords": ["ration","supplies","ammunition","ordnance","clothing","vehicle","transport","fuel","pol","stores","equipment","repair","maintenance","accommodation","works","barrack","procurement","purchase","indent","demand","stock","condemnation","movement","weapon spares","furniture"]}
++}
+diff --git a/dak_router.py b/dak_router.py
+new file mode 100644
+index 0000000..39ba8ad
+--- /dev/null
++++ b/dak_router.py
+@@ -0,0 +1,131 @@
++"""Inward letter triage: originator, A/G/Q branch, recipient and reply draft.
++
++Rules decide the branch so every result is explainable and works without Ollama.
++Ollama is used only for the reply draft. Nothing is sent without a user click.
++"""
++import json
++import re
++from datetime import datetime
++from pathlib import Path
++
++from database import get_email_details, get_session
++from models import DakTriage, FileAction, FileDraft
++from workflow import list_active_users, route_uploaded_email
++
++RULES_PATH = Path(__file__).with_name("branch_rules.json")
++NOT_IDENTIFIED = "Not identified - check the letter"
++NOISE = re.compile(r"^(?:tele|tel|fax|e-?mail|through|secret|confidential|restricted|unclassified|by\s+(?:hand|post|sds))\b", re.I)
++# Account section/appointment tokens that mark which branch an account serves.
++ACCOUNT_TOKENS = {
++    "A": {"a", "aq", "adm", "adjt", "adjutant", "aag", "daag", "pers"},
++    "G": {"g", "gs", "gso1", "gso2", "gso3", "ops", "trg", "int"},
++    "Q": {"q", "aq", "qm", "aqmg", "daqmg", "log"},
++}
++
++
++def load_rules():
++    return json.loads(RULES_PATH.read_text(encoding="utf-8"))
++
++
++def _hits(keywords, text):
++    return [w for w in keywords if re.search(rf"\b{re.escape(w)}s?\b", text, re.I)]
++
++
++def classify_branch(letter_no, subject, body):
++    """Return (branch or None, confidence, reasons). None means a person decides."""
++    scores, reasons = {}, {}
++    parts = {p.strip().upper() for p in re.split(r"[/\\]", letter_no or "")}
++    for code, rule in load_rules().items():
++        in_subject = _hits(rule["keywords"], subject or "")
++        in_body = [w for w in _hits(rule["keywords"], body or "") if w not in in_subject]
++        score = 3 * len(in_subject) + min(len(in_body), 4)
++        why = []
++        if in_subject:
++            why.append("subject: " + ", ".join(in_subject))
++        if in_body:
++            why.append("body: " + ", ".join(in_body[:4]))
++        if code in parts:
++            score += 4
++            why.append(f"letter number carries /{code}")
++        scores[code], reasons[code] = score, why
++    ranked = sorted(scores, key=scores.get, reverse=True)
++    best, second = scores[ranked[0]], scores[ranked[1]]
++    if best < 3 or best - second < 2:
++        close = [f"{c}={scores[c]}" for c in ranked]
++        return None, "Review", ["No clear winner (" + ", ".join(close) + ")"]
++    return ranked[0], "High" if best - second >= 4 else "Medium", reasons[ranked[0]]
++
++
++def originator(sender):
++    """Clean the originator block the parser found above the letter number."""
++    parts = [p.strip() for p in (sender or "").split(",")]
++    parts = [p for p in parts if p and not NOISE.match(p)]
++    parts = [re.sub(r"^from\s*[:\-]\s*", "", p, flags=re.I) for p in parts]
++    return ", ".join(parts) or NOT_IDENTIFIED
++
++
++def suggest_recipient(branch, users):
++    """Return the one account serving this branch, preferring the section field."""
++    if not branch:
++        return None
++    for field in ("section", "appointment"):
++        matches = [u for u in users
++                   if ACCOUNT_TOKENS[branch] & set(re.findall(r"[a-z0-9]+", (u.get(field) or "").casefold()))]
++        if matches:
++            # Several holders: leave the choice to the user.
++            return matches[0] if len(matches) == 1 else None
++    return None
++
++
++def get_triage(email_id):
++    with get_session() as db:
++        row = db.get(DakTriage, email_id)
++        if not row:
++            return None
++        return {c.name: getattr(row, c.name) for c in DakTriage.__table__.columns}
++
++
++def triage_email(email_id, actor_user_id, draft=True):
++    """Classify one stored letter and, by default, prepare its reply draft."""
++    details = get_email_details(email_id)
++    if not details:
++        raise ValueError("The letter could not be found.")
++    letter_no = None if details["letter_no"] == "Unknown" else details["letter_no"]
++    branch, confidence, reasons = classify_branch(letter_no, details["subject"], details["body"])
++    user = suggest_recipient(branch, list_active_users(exclude_user_id=actor_user_id))
++    old = get_triage(email_id) or {}
++    text, error = old.get("draft"), None
++    if draft and not text:
++        try:
++            from ask import generate_reply_report
++            text, _ = generate_reply_report(email_id)
++        except RuntimeError as exc:
++            error = str(exc)
++    with get_session() as db:
++        row = db.get(DakTriage, email_id) or DakTriage(email_id=email_id)
++        row.branch, row.confidence, row.reasons = branch, confidence, "; ".join(reasons)
++        row.received_from = originator(details["sender"])
++        row.addressed_to = details["receiver"] or NOT_IDENTIFIED
++        row.suggested_user_id = user["user_id"] if user else None
++        row.draft, row.draft_error, row.updated_at = text, error, datetime.utcnow()
++        db.add(row)
++        db.commit()
++    return get_triage(email_id)
++
++
++def confirm_and_send(email_id, actor_user_id, recipient_user_id, branch, draft_text):
++    """Mark the letter to the chosen account and attach the reviewed draft."""
++    if branch not in load_rules():
++        raise ValueError("Choose branch A, G or Q before sending.")
++    case_id = route_uploaded_email(email_id, actor_user_id, recipient_user_id)
++    with get_session() as db:
++        row = db.get(DakTriage, email_id)
++        if row:
++            row.branch, row.draft = branch, draft_text
++        if (draft_text or "").strip():
++            db.add(FileDraft(case_id=case_id, author_user_id=actor_user_id,
++                             draft_type="Letter", content=draft_text.strip()))
++        db.add(FileAction(case_id=case_id, actor_user_id=actor_user_id,
++                          action="TRIAGE", remarks=f"Confirmed {branch} Branch."))
++        db.commit()
++    return case_id
+diff --git a/models.py b/models.py
+index ca63af5..b228034 100644
+--- a/models.py
++++ b/models.py
+@@ -98,6 +98,23 @@ class SummaryCache(Base):
+     email = relationship("Email", back_populates="summaries")
+ 
+ 
++class DakTriage(Base):
++    """Branch, originator, recipient suggestion and reply draft for one letter."""
++
++    __tablename__ = "dak_triage"
++
++    email_id = Column(Integer, ForeignKey("emails.email_id", ondelete="CASCADE"), primary_key=True)
++    branch = Column(String(1))
++    confidence = Column(String(10))
++    reasons = Column(Text)
++    received_from = Column(Text)
++    addressed_to = Column(Text)
++    suggested_user_id = Column(Integer, ForeignKey("users.user_id"))
++    draft = Column(Text)
++    draft_error = Column(Text)
++    updated_at = Column(DateTime, default=datetime.utcnow)
++
++
+ class User(Base):
+     """Authorised local application account."""
+ 
+diff --git a/test_dak_router.py b/test_dak_router.py
+new file mode 100644
+index 0000000..6aea103
+--- /dev/null
++++ b/test_dak_router.py
+@@ -0,0 +1,23 @@
++from dak_router import classify_branch, originator, suggest_recipient
++
++
++def test_each_branch():
++    assert classify_branch("12/1/A", "ANNUAL LEAVE PLAN", "")[0] == "A"
++    assert classify_branch("2158/G", "TRAINING EXERCISE", "")[0] == "G"
++    assert classify_branch("77/Q", "DEMAND OF RATION AND CLOTHING", "")[0] == "Q"
++
++
++def test_unclear_letter_goes_to_review():
++    assert classify_branch(None, "GENERAL INSTRUCTIONS", "")[0] is None
++    assert classify_branch(None, "LEAVE AND VEHICLE", "")[0] is None
++
++
++def test_originator_drops_contact_lines():
++    assert originator("Tele: 1234, HQ 1 Inf Bde, PIN 900001") == "HQ 1 Inf Bde, PIN 900001"
++
++
++def test_recipient_must_be_unambiguous():
++    users = [{"user_id": 1, "section": "G Ops", "appointment": "GSO2"},
++             {"user_id": 2, "section": "Q", "appointment": "DAQMG"}]
++    assert suggest_recipient("Q", users)["user_id"] == 2
++    assert suggest_recipient("A", users) is None
+diff --git a/triage_ui.py b/triage_ui.py
+new file mode 100644
+index 0000000..151f408
+--- /dev/null
++++ b/triage_ui.py
+@@ -0,0 +1,52 @@
++"""Review panel for automatic letter triage."""
++import streamlit as st
++
++from dak_router import confirm_and_send, get_triage, load_rules, triage_email
++from reply_document import build_reply_docx
++from workflow import list_active_users
++
++
++def render_triage(documents, user_id):
++    st.markdown("### Inward triage")
++    st.caption("Suggestions only. Check branch, recipient and draft before sending.")
++    rules = load_rules()
++    users = {u["user_id"]: u for u in list_active_users(exclude_user_id=user_id)}
++    for doc in documents:
++        eid = doc["email_id"]
++        item = get_triage(eid)
++        if not item:
++            with st.spinner(f"Classifying and drafting: {doc['filename']}"):
++                item = triage_email(eid, user_id)
++        tag = f"{item['branch']} Branch" if item["branch"] else "Needs review"
++        with st.expander(f"[{tag}] {doc['subject']} - {doc['letter_no']}", expanded=True):
++            st.text(f"Received from : {item['received_from']}\n"
++                    f"Addressed to  : {item['addressed_to']}\n"
++                    f"Reply goes to : {item['received_from']}\n"
++                    f"Confidence    : {item['confidence']} ({item['reasons']})")
++            codes = list(rules)
++            branch = st.selectbox(
++                "Branch", codes,
++                index=codes.index(item["branch"]) if item["branch"] else None,
++                format_func=lambda c: rules[c]["name"], key=f"triage_branch_{eid}")
++            ids = list(users)
++            suggested = item["suggested_user_id"]
++            recipient = st.selectbox(
++                "Mark to", ids,
++                index=ids.index(suggested) if suggested in ids else None,
++                format_func=lambda i: users[i]["label"], key=f"triage_to_{eid}")
++            if item["draft_error"]:
++                st.warning("Draft not created: " + item["draft_error"])
++                if st.button("Retry draft", key=f"triage_retry_{eid}"):
++                    triage_email(eid, user_id)
++                    st.rerun()
++            text = st.text_area("Reply draft", item["draft"] or "", height=320, key=f"triage_text_{eid}_{item['updated_at']}")
++            if text.strip():
++                st.download_button("Download Word draft", build_reply_docx(text),
++                                   file_name=doc["reply_download_name"], key=f"triage_docx_{eid}")
++            if st.button("Confirm and send", key=f"triage_send_{eid}",
++                         disabled=not (branch and recipient)):
++                try:
++                    case_id = confirm_and_send(eid, user_id, recipient, branch, text)
++                    st.success(f"Sent as file #{case_id}.")
++                except (ValueError, PermissionError) as error:
++                    st.error(str(error))
+diff --git a/ui.py b/ui.py
+index 07e26e1..48e58fe 100644
+--- a/ui.py
++++ b/ui.py
+@@ -32,6 +32,7 @@ from database import (
+ from embeddings import build_embeddings
+ from pdf_ocr import is_pdf_encrypted, make_pdf_searchable, searchable_path
+ from reply_document import build_reply_docx
++from triage_ui import render_triage
+ from draft_editor import render_draft_editor
+ from workflow import (
+     distribute_saved_email,
+@@ -483,7 +484,6 @@ def render_workspace():
+ 
+     with upload_tab:
+         st.subheader("Upload and send letters")
+-        summary_language = st.radio("Summary language", ["English", "Hinglish"], horizontal=True, key="upload_summary_language")
+         uploader_version = st.session_state.get("uploader_version", 0)
+         files = st.file_uploader(
+             "Choose DOCX, DOC, PDF, JPG, or JPEG files",
+@@ -524,7 +524,6 @@ def render_workspace():
+                         })
+ 
+                 uploaded_documents = []
+-                progress.write("Creating AI summaries of the uploaded letters...")
+                 uploaded_names = set(saved + existing)
+                 documents = {item["email_id"]: item for item in result.get("processed_documents", [])}
+                 for item in find_saved_uploads([UPLOAD_DIR / name for name in existing]):
+@@ -544,8 +543,6 @@ def render_workspace():
+                         "filename": document["filename"],
+                         "letter_no": details["letter_no"],
+                         "subject": details["subject"] or "No subject",
+-                        "ai_summary": safe_letter_summary(document["email_id"], summary_language),
+-                        "summary_version": SUMMARY_VERSION + ":details-v1:" + summary_language,
+                         "reply_download_name": (
+                             f"{safe_stem or 'letter'}_draft_reply.docx"
+                         ),
+@@ -597,116 +594,7 @@ def render_workspace():
+ 
+             uploaded_documents = previous_result.get("uploaded_documents", [])
+             if uploaded_documents:
+-                st.markdown("### AI summaries of uploaded letters")
+-                for document in uploaded_documents:
+-                    if document.get("summary_version") != SUMMARY_VERSION + ":details-v1:" + summary_language:
+-                        refreshed = get_email_details(document["email_id"])
+-                        if refreshed:
+-                            document["subject"] = refreshed["subject"] or "No subject"
+-                            document["letter_no"] = refreshed["letter_no"]
+-                        document["ai_summary"] = safe_letter_summary(document["email_id"], summary_language)
+-                        document["summary_version"] = SUMMARY_VERSION + ":details-v1:" + summary_language
+-                    with st.expander(f"{document['subject']} — {document['letter_no']}", expanded=True):
+-                        st.text(document.get("ai_summary") or "Summary is not available. Retry from Explore Letters.")
+-                st.markdown("#### Send letter to appointment")
+-                uploaded_options = {
+-                    (
+-                        f"{item['subject']} | {item['letter_no']} | "
+-                        f"{item['filename']}"
+-                    ): item
+-                    for item in uploaded_documents
+-                }
+-                selected_upload_label = next(iter(uploaded_options)) if len(uploaded_options) == 1 else st.selectbox(
+-                    "Choose which uploaded letter to send", uploaded_options,
+-                    key="selected_uploaded_letter_action")
+-                selected_upload = uploaded_options[selected_upload_label]
+-
+-                recipients = list_active_users(
+-                    exclude_user_id=st.session_state["authenticated_user_id"]
+-                )
+-                if recipients:
+-                    st.caption(
+-                        "Select the appointment that should receive this letter. "
+-                        "Every active account is shown below."
+-                    )
+-                    recipient_columns = st.columns(min(3, len(recipients)))
+-                    for index, recipient in enumerate(recipients):
+-                        button_label = (
+-                            f"{recipient['appointment']}\n\n"
+-                            f"{recipient['display_name']} · {recipient['section']}"
+-                        )
+-                        if recipient_columns[index % len(recipient_columns)].button(
+-                            button_label,
+-                            key=(
+-                                f"route_upload_{selected_upload['email_id']}_"
+-                                f"{recipient['user_id']}"
+-                            ),
+-                            use_container_width=True,
+-                        ):
+-                            try:
+-                                case_id = route_uploaded_email(
+-                                    selected_upload["email_id"],
+-                                    st.session_state["authenticated_user_id"],
+-                                    recipient["user_id"],
+-                                )
+-                                st.success(
+-                                    f"Letter sent to {recipient['appointment']} "
+-                                    f"({recipient['display_name']}) as file #{case_id}."
+-                                )
+-                            except Exception as error:
+-                                st.error(str(error))
+-
+-                else:
+-                    st.warning(
+-                        "Create another active account with an appointment before "
+-                        "sending this letter."
+-                    )
+-
+-                if st.button(
+-                    "Create draft reply",
+-                    key=f"upload_reply_{selected_upload['email_id']}",
+-                    use_container_width=True,
+-                ):
+-                    outputs = previous_result.setdefault("generated_outputs", [])
+-                    output = next(
+-                        (
+-                            item for item in outputs
+-                            if item["email_id"] == selected_upload["email_id"]
+-                        ),
+-                        None,
+-                    )
+-                    if output is None:
+-                        output = dict(selected_upload)
+-                        outputs.append(output)
+-                    output.pop("reply_error", None)
+-                    try:
+-                        with st.spinner("Creating the formatted draft reply..."):
+-                            output["reply"], _ = generate_reply_report(
+-                                selected_upload["email_id"]
+-                            )
+-                            output["reply_docx"] = build_reply_docx(output["reply"])
+-                    except RuntimeError as error:
+-                        output["reply_error"] = str(error)
+-                    st.rerun()
+-
+-            generated_outputs = [
+-                item for item in previous_result.get("generated_outputs", [])
+-                if item.get("reply") or item.get("reply_error")
+-            ]
+-            if generated_outputs:
+-                st.markdown("### Generated outputs")
+-                st.caption(
+-                    "AI-generated draft replies should be reviewed before use."
+-                )
+-                for item in generated_outputs:
+-                    with st.expander(
+-                        f"{item['subject']} - {item['letter_no']}",
+-                        expanded=True,
+-                    ):
+-                        if item.get("reply"):
+-                            render_draft_editor(item)
+-                        if item.get("reply_error"):
+-                            st.warning("Draft reply: " + item["reply_error"])
++                render_triage(uploaded_documents, st.session_state["authenticated_user_id"])
+ 
+ 
+     with explore_tab:
