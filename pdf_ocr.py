@@ -58,6 +58,56 @@ def _safe_close(resource):
             pass
 
 
+def _crop_to_text(image, padding=20):
+    """Crop wide empty margins; Tesseract drops sparse header lines on A4 pages."""
+    try:
+        import numpy as np
+    except ImportError:
+        return image
+    pixels = np.asarray(image.convert("L"), dtype=np.uint8) < 200
+    rows = np.where(pixels.any(axis=1))[0]
+    columns = np.where(pixels.any(axis=0))[0]
+    if rows.size == 0 or columns.size == 0:
+        return image
+    box = (
+        max(0, int(columns[0]) - padding),
+        max(0, int(rows[0]) - padding),
+        min(image.width, int(columns[-1]) + padding + 1),
+        min(image.height, int(rows[-1]) + padding + 1),
+    )
+    if box[2] - box[0] < 40 or box[3] - box[1] < 40:
+        return image
+    return image.crop(box)
+
+
+def _deskew(image):
+    """Straighten small scan skew using horizontal projection sharpness."""
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return image
+    thumb = image.copy()
+    thumb.thumbnail((700, 700))
+    ink = np.asarray(thumb.convert("L"), dtype=np.uint8) < 160
+    if ink.sum() < 100:
+        return image
+    best_angle, best_score = 0.0, -1.0
+    source = Image.fromarray(np.where(ink, 0, 255).astype(np.uint8))
+    for step in range(-8, 9):
+        angle = step * 0.5
+        rotated = np.asarray(
+            source.rotate(angle, resample=Image.NEAREST, expand=False, fillcolor=255)
+        ) < 128
+        rows = rotated.sum(axis=1).astype(np.float64)
+        score = float(np.square(rows).sum())
+        if score > best_score:
+            best_angle, best_score = angle, score
+    if abs(best_angle) >= 0.1:
+        image = image.rotate(best_angle, resample=Image.BICUBIC, expand=False, fillcolor=255)
+    return image
+
+
 def searchable_path(file_path):
     """Return the canonical output path without duplicating the suffix."""
     path = Path(file_path)
@@ -233,7 +283,9 @@ def _ocr_pdf(source, destination, dpi=300, suppress_watermark=False):
 
     def prepare_image(image):
         image = ImageOps.exif_transpose(image)
-        grayscale = ImageOps.autocontrast(ImageOps.grayscale(image), cutoff=1)
+        # No percentile clipping: on blurry scans it turns faint text edges into
+        # harsh speckle that Tesseract then drops as noise.
+        grayscale = ImageOps.autocontrast(ImageOps.grayscale(image))
         rotated_by_osd = False
         try:
             rotation = int(pytesseract.image_to_osd(grayscale, output_type=pytesseract.Output.DICT)["rotate"])
@@ -274,48 +326,31 @@ def _ocr_pdf(source, destination, dpi=300, suppress_watermark=False):
                 return confidence_score + 500 * len(recognized & common_words)
 
             grayscale = max(candidates, key=score)
+        grayscale = _crop_to_text(grayscale)
+        grayscale = _deskew(grayscale)
+        plain = grayscale
         grayscale = ImageEnhance.Contrast(grayscale).enhance(1.6)
         enhanced = ImageEnhance.Sharpness(grayscale).enhance(1.5)
 
-        if suppress_watermark:
-            # Always retain unthresholded candidates: faint letter text can be
-            # erased by the watermark-removal thresholds.
-            candidates = [ImageOps.grayscale(image), enhanced] + [
-                enhanced.point(lambda pixel, level=level: 255 if pixel > level else 0)
-                for level in (125, 140, 155)
-            ]
-            results = [
-                (candidate, pytesseract.image_to_string(candidate, config="--psm 6"))
-                for candidate in candidates
-            ]
-            best = max(results, key=lambda result: text_score(result[1]))
-            if _page_has_useful_text(best[1]):
-                return best
-            for mode in (3, 11):
-                results.append((enhanced, pytesseract.image_to_string(enhanced, config=f"--psm {mode}")))
-            return max(results, key=lambda result: text_score(result[1]))
-
-        probe_text = pytesseract.image_to_string(enhanced, config="--psm 6")
-        if len("".join(character for character in probe_text if character.isalnum())) >= 40:
-            return enhanced, probe_text
-
-        # Uneven grey paper can look clear to a person while Tesseract sees no
-        # text at all. Try several monochrome levels and select the variant that
-        # produces the strongest plausible English/administrative text.
-        threshold_variants = [
+        # Uneven paper, skew and watermarks make one fixed preprocessing choice
+        # unreliable. Always compare several candidates and keep the strongest
+        # plausible administrative text. Keep unthresholded candidates so faint
+        # letter text is not erased when a watermark is present.
+        levels = (125, 140, 155) if suppress_watermark else (110, 130, 150)
+        candidates = [plain, enhanced] + [
             enhanced.point(lambda pixel, level=level: 255 if pixel > level else 0)
-            for level in (100, 120, 140, 160)
+            for level in levels
         ]
         results = [
             (candidate, pytesseract.image_to_string(candidate, config="--psm 6"))
-            for candidate in threshold_variants
+            for candidate in candidates
         ]
-        results.append((enhanced, probe_text))
-        results.append((ImageOps.grayscale(image), pytesseract.image_to_string(ImageOps.grayscale(image), config="--psm 3")))
         best = max(results, key=lambda result: text_score(result[1]))
-        if not _page_has_useful_text(best[1]):
-            results.append((enhanced, pytesseract.image_to_string(enhanced, config="--psm 11")))
-        return max(results, key=lambda result: text_score(result[1]))
+        if suppress_watermark or not _page_has_useful_text(best[1]):
+            for mode in (3, 11):
+                results.append((enhanced, pytesseract.image_to_string(enhanced, config=f"--psm {mode}")))
+            best = max(results, key=lambda result: text_score(result[1]))
+        return best
 
     def invisible_text_overlay(width, height, text):
         stream = BytesIO()

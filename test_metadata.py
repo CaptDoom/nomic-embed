@@ -111,6 +111,39 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(result["date"], "Apr 2026")
         self.assertEqual(result["reference_nos"], ["1507/24/A2"])
 
+    def test_numbered_reference_list_is_not_sender_or_own_date(self):
+        text = """
+        HQ 99 Sample Bde
+        PIN-900000
+        c/o 56 APO
+        1. Ref your letter No 1001/1/A dt 12 Dec 2026.
+        2. This HQ letter No 7012/Q2 dt 23 Dec 2025.
+        7012/101/Q2 12 Dec 2026
+        All Units
+        ATT OF VEHS FOR THE PD
+        1. Move vehs by 20 Jan 2027.
+        """
+        result = self.parser.extract(text)
+        self.assertEqual(result["letter_no"], "7012/101/Q2")
+        self.assertEqual(result["date"], "12 Dec 2026")
+        self.assertEqual(result["subject"], "ATT OF VEHS FOR THE PD")
+        self.assertIn("HQ 99 Sample Bde", result["sender"])
+        self.assertNotIn("Ref", result["sender"])
+
+    def test_only_numbered_references_give_no_own_number_date_or_sender(self):
+        text = """
+        1 . Ref fwg, 1.1. This HQ letter No 7012/Q2 dt 23 Dec 2025.
+        2. Another letter No 1234/5/Q dt 01 Jan 2026.
+        """
+        result = self.parser.extract(text)
+        self.assertIsNone(result["letter_no"])
+        self.assertIsNone(result["date"])
+        self.assertIsNone(result["sender"])
+
+    def test_scanner_contact_line_is_normalised(self):
+        result = self.parser.extract("HQ 1 Inf Bde\nPIN-900001\nclo 56 APO\n100/2/A 01 Jan 2026\nSUBJECT")
+        self.assertIn("c/o 56 APO", result["sender"])
+
     def test_grant_table_does_not_invent_primary_number_or_date(self):
         text = """
         ACG GRANT (38 IBSC)
