@@ -1,7 +1,8 @@
 ## Automatic Mail Management System
 
-DOCX letter ingestion backed by SQLite, ready for a later offline embedding and
-Ollama summary phase.
+Offline letter management for an office. It reads DOCX, DOC, PDF and image
+letters, stores them in SQLite, and uses local Ollama models for summaries,
+semantic search and reply drafts. It does not use cloud APIs or send telemetry.
 
 ### Database schema
 
@@ -46,6 +47,48 @@ questions using the existing offline Ollama models.
 Run `python watcher.py` in a separate terminal to monitor the `emails/`
 folder. New supported documents are automatically ingested and indexed. Press
 `Ctrl+C` to stop the watcher.
+
+### Accounts and access
+
+Public registration always creates a normal `USER` account. It never creates
+an Admin. The first Super Admin is made only by the local owner with the setup
+script:
+
+```
+set DAAK_SETUP_TOKEN=<at-least-8-random-characters>
+python tools/provision_super_admin.py <username> <password>
+```
+
+The script works only when no Admin or Super Admin exists. Backend actions
+check the active account in the database. Recipients must be active and in the
+actor's office. Legacy records have no office owner yet; they stay hidden from
+normal users until an office migration is done.
+
+### Triage, drafts and sending
+
+Triage suggests one or more branches for a letter. A user confirms the branch
+before anything is sent. Sending to several recipients is atomic: all drafts
+and actions are attached, or none are. Drafts are checked for unsafe claims
+and decisions before they are shown. A human must confirm before any send.
+
+### Performance
+
+Draft and summary reuse the stored letter body. They do not re-read the source
+file or run OCR again. Triage classifies the letter when the page opens; the
+AI draft is made only on request. Related letters load only linked rows, and
+reference refresh scans only new letter numbers. Run `python tools/profile_efficiency.py`
+to measure these paths on dummy data.
+
+### Tests
+
+Run the test suite from the project folder:
+
+```
+.venv/Scripts/python.exe -m unittest discover -p "test_*.py"
+```
+
+The plain functions in `test_dak_router.py` are not found by unittest. Run them
+with a small Python loop, or check them in a browser.
 
 ### Download a saved letter
 
