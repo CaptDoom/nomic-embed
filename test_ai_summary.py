@@ -136,7 +136,7 @@ class AISummaryTests(unittest.TestCase):
             self.assertEqual(generate.call_count, 3)
         engine.dispose()
 
-    def test_old_record_uses_full_source_without_repeated_extraction(self):
+    def test_summary_reuses_stored_body_without_rereading_source(self):
         engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(engine)
         factory = sessionmaker(bind=engine)
@@ -145,15 +145,16 @@ class AISummaryTests(unittest.TestCase):
             path.write_bytes(b"source-placeholder")
             with factory() as db:
                 db.add(Email(email_id=1, letter_no="A/1", document_hash="a"*64, source_filepath=str(path)))
-                db.add(EmailBody(email_id=1, body="Old incomplete body"))
+                db.add(EmailBody(email_id=1, body="Stored letter body"))
                 db.commit()
             with patch.object(database, "SessionLocal", factory), \
                  patch("extractor.EmailExtractor.read_file", return_value="Full header and all letter text") as read, \
                  patch.object(ai_summary, "generate_ai_summary", return_value="Checked summary") as generate:
                 ai_summary.summarise_letter(1)
-                self.assertEqual(generate.call_args.kwargs["body"], "Full header and all letter text")
+                self.assertEqual(generate.call_args.kwargs["body"], "Stored letter body")
                 ai_summary.summarise_letter(1)
-                self.assertEqual(read.call_count, 1)
+                self.assertEqual(generate.call_count, 1)
+                read.assert_not_called()
         engine.dispose()
 
 

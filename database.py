@@ -9,7 +9,7 @@ from collections import deque
 from contextlib import closing
 from pathlib import Path
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, func, or_
 from sqlalchemy.orm import sessionmaker
 
 from models import Base, Email, EmailBody, ProcessingLog, Relationship
@@ -42,7 +42,12 @@ def create_database():
         with closing(sqlite3.connect(str(DATABASE_PATH))) as source:
             existing = {row[1] for row in source.execute("PRAGMA table_info(users)")}
             email_columns = {row[1] for row in source.execute("PRAGMA table_info(emails)")}
-            if existing and ("office_key" not in existing or "deadline" not in email_columns):
+            triage_columns = {row[1] for row in source.execute("PRAGMA table_info(dak_triage)")}
+            if existing and (
+                "office_key" not in existing
+                or "deadline" not in email_columns
+                or (triage_columns and not {"suggested_branch", "confirmed_branch"} <= triage_columns)
+            ):
                 backup_dir = DATABASE_PATH.parent / "backups"
                 backup_dir.mkdir(exist_ok=True)
                 backup_path = backup_dir / ("before_presence_" + datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f") + ".db")
@@ -122,6 +127,22 @@ def create_database():
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_file_cases_file_no "
             "ON file_cases(file_no)"
         )
+        triage_columns = {
+            row[1]
+            for row in connection.exec_driver_sql("PRAGMA table_info(dak_triage)")
+        }
+        if "suggested_branch" not in triage_columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE dak_triage ADD COLUMN suggested_branch VARCHAR(1)"
+            )
+            connection.exec_driver_sql(
+                "UPDATE dak_triage SET suggested_branch = branch "
+                "WHERE suggested_branch IS NULL"
+            )
+        if "confirmed_branch" not in triage_columns:
+            connection.exec_driver_sql(
+                "ALTER TABLE dak_triage ADD COLUMN confirmed_branch VARCHAR(1)"
+            )
         from search_index import ensure_search_index
         ensure_search_index(connection)
     print("Database created successfully!")
@@ -215,28 +236,35 @@ def create_reference_relationships(reference_pairs):
     session = get_session()
     try:
         created = 0
+        source_ids = {source_id for source_id, _ in reference_pairs}
+        if not source_ids:
+            return 0
         # Include both committed relationships and relationships added earlier
         # in this batch. Session autoflush is disabled, so repeated SELECTs do
         # not otherwise see pending INSERT objects.
         known_relationships = {
-            (link.source_email_id, link.target_email_id, link.relation)
-            for link in session.query(Relationship).all()
+            (source_id, target_id, relation)
+            for source_id, target_id, relation in session.query(
+                Relationship.source_email_id,
+                Relationship.target_email_id,
+                Relationship.relation,
+            ).filter(Relationship.source_email_id.in_(source_ids))
         }
         emails_by_key = {
-            letter_number_key(email.letter_no): email
-            for email in session.query(Email).all()
-            if letter_number_key(email.letter_no)
+            letter_number_key(letter_no): email_id
+            for email_id, letter_no in session.query(Email.email_id, Email.letter_no)
+            if letter_number_key(letter_no)
         }
         for source_email_id, referenced_letter_no in reference_pairs:
-            target = emails_by_key.get(letter_number_key(referenced_letter_no))
-            if not target or target.email_id == source_email_id:
+            target_id = emails_by_key.get(letter_number_key(referenced_letter_no))
+            if not target_id or target_id == source_email_id:
                 continue
-            relationship_key = (source_email_id, target.email_id, "REFERS_TO")
+            relationship_key = (source_email_id, target_id, "REFERS_TO")
             if relationship_key in known_relationships:
                 continue
             session.add(Relationship(
                 source_email_id=source_email_id,
-                target_email_id=target.email_id,
+                target_email_id=target_id,
                 relation="REFERS_TO",
             ))
             known_relationships.add(relationship_key)
@@ -304,13 +332,23 @@ def get_email_details(email_id):
             return None
 
         body = session.query(EmailBody).filter(EmailBody.email_id == email_id).first()
-        emails_by_id = {item.email_id: item for item in session.query(Email).all()}
-        related = []
-        for link in session.query(Relationship).filter(
+        links = session.query(Relationship).filter(
             (Relationship.source_email_id == email_id) | (Relationship.target_email_id == email_id)
-        ):
+        ).all()
+        other_ids = {
+            link.target_email_id if link.source_email_id == email_id else link.source_email_id
+            for link in links
+        }
+        emails_by_id = (
+            {item.email_id: item for item in session.query(Email).filter(Email.email_id.in_(other_ids))}
+            if other_ids else {}
+        )
+        related = []
+        for link in links:
             is_source = link.source_email_id == email_id
-            other = emails_by_id[link.target_email_id if is_source else link.source_email_id]
+            other = emails_by_id.get(link.target_email_id if is_source else link.source_email_id)
+            if not other:
+                continue
             related.append({
                 "direction": "Refers to" if is_source else "Referred by",
                 "letter_no": other.letter_no or "Unknown",
@@ -348,15 +386,27 @@ def get_email_details(email_id):
         session.close()
 
 
-def list_email_reference_texts():
-    """Return stored bodies needed for the lightweight relationship refresh."""
+def list_email_reference_texts(letter_nos=None):
+    """Return stored bodies needed for the lightweight relationship refresh.
+
+    When letter_nos is given, only bodies that can mention one of those new
+    letter numbers are returned. None keeps the full scan for compatibility.
+    """
     session = get_session()
     try:
-        records = (
-            session.query(Email, EmailBody)
-            .join(EmailBody, Email.email_id == EmailBody.email_id)
-            .all()
+        query = session.query(Email, EmailBody).join(
+            EmailBody, Email.email_id == EmailBody.email_id
         )
+        if letter_nos is not None:
+            patterns = []
+            for letter_no in letter_nos:
+                tokens = [token for token in re.split(r"[^a-z0-9]+", (letter_no or "").casefold()) if token]
+                if tokens:
+                    patterns.append("%" + "%".join(tokens) + "%")
+            if not patterns:
+                return []
+            query = query.filter(or_(*(func.lower(EmailBody.body).like(pattern) for pattern in patterns)))
+        records = query.all()
         return [
             {
                 "email_id": email.email_id,
@@ -377,11 +427,12 @@ def find_email_by_letter_no(letter_no):
 
     session = get_session()
     try:
-        email = next(
-            (item for item in session.query(Email).all() if letter_number_key(item.letter_no) == normalized),
+        email_id = next(
+            (item_id for item_id, letter_no in session.query(Email.email_id, Email.letter_no)
+             if letter_number_key(letter_no) == normalized),
             None,
         )
-        return get_email_details(email.email_id) if email else None
+        return get_email_details(email_id) if email_id else None
     finally:
         session.close()
 

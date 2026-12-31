@@ -86,7 +86,9 @@ class PdfOcrTests(unittest.TestCase):
                  patch("pytesseract.image_to_string", side_effect=recognize):
                 pdf_ocr._ocr_pdf(source, output, suppress_watermark=True)
             self.assertIn("training report", "\n".join(direct_pdf_pages(output)))
-            self.assertEqual(len(calls), 5)
+            # Plain, enhanced, three thresholds, then the two psm fallbacks
+            # used for watermark pages.
+            self.assertEqual(len(calls), 7)
 
     def test_readable_pdf_uses_direct_extraction_without_ocr(self):
         from extractor import EmailExtractor

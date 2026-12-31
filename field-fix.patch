@@ -1,0 +1,332 @@
+diff --git a/ask.py b/ask.py
+index 90a8711..25347aa 100644
+--- a/ask.py
++++ b/ask.py
+@@ -6,7 +6,7 @@ from pathlib import Path
+ import requests
+ 
+ from database import get_email_details
+-from draft_guard import assemble, filter_body
++from draft_guard import assemble, clean_sender, filter_body
+ from extractor import EmailExtractor
+ from search import retrieve
+ 
+@@ -68,6 +68,12 @@ def generate_reply_report(email_id):
+     if not (details.get("body") or "").strip():
+         raise RuntimeError("The selected letter does not contain readable text for a reply.")
+ 
++    details["sender"] = clean_sender(details.get("sender"))
++    if not details["sender"] or not details.get("subject"):
++        raise RuntimeError(
++            "Sender or subject was not read reliably. Correct the fields, save, then regenerate."
++        )
++
+     source_text = details["body"]
+     source_path = Path(details.get("source_filepath") or "")
+     if source_path.is_file():
+diff --git a/branch_rules.json b/branch_rules.json
+index 4109fbc..488f01c 100644
+--- a/branch_rules.json
++++ b/branch_rules.json
+@@ -1,8 +1,113 @@
+ {
+-  "A": {"name": "A Branch (Personnel & Administration)",
+-        "keywords": ["leave","posting","promotion","discipline","court of inquiry","pay","allowance","pension","medical","welfare","manpower","recruitment","confidential report","acr","honours","award","marriage","grievance","strength return","casualty","documentation","ceremonial","canteen","family accommodation"]},
+-  "G": {"name": "G Branch (General Staff: Ops, Int, Training)",
+-        "keywords": ["operation","operational","training","exercise","course","cadre","intelligence","security","cyber","signal","communication","firing","range","deployment","reconnaissance","war game","wargame","competition","sports","conference","inspection of training","surveillance"]},
+-  "Q": {"name": "Q Branch (Logistics & Supplies)",
+-        "keywords": ["ration","supplies","ammunition","ordnance","clothing","vehicle","transport","fuel","pol","stores","equipment","repair","maintenance","accommodation","works","barrack","procurement","purchase","indent","demand","stock","condemnation","movement","weapon spares","furniture"]}
+-}
++  "A": {
++    "name": "A Branch (Personnel & Administration)",
++    "keywords": [
++      "leave",
++      "posting",
++      "promotion",
++      "discipline",
++      "court of inquiry",
++      "pay",
++      "allowance",
++      "pension",
++      "medical",
++      "welfare",
++      "manpower",
++      "recruitment",
++      "confidential report",
++      "acr",
++      "honours",
++      "award",
++      "marriage",
++      "grievance",
++      "strength return",
++      "casualty",
++      "documentation",
++      "ceremonial",
++      "canteen",
++      "family accommodation",
++      "lve",
++      "postg",
++      "pers",
++      "manpower state",
++      "discp",
++      "med",
++      "adm"
++    ]
++  },
++  "G": {
++    "name": "G Branch (General Staff: Ops, Int, Training)",
++    "keywords": [
++      "operation",
++      "operational",
++      "training",
++      "exercise",
++      "course",
++      "cadre",
++      "intelligence",
++      "security",
++      "cyber",
++      "signal",
++      "communication",
++      "firing",
++      "range",
++      "deployment",
++      "reconnaissance",
++      "war game",
++      "wargame",
++      "competition",
++      "sports",
++      "conference",
++      "inspection of training",
++      "surveillance",
++      "trg",
++      "ex",
++      "ops",
++      "sigs",
++      "comn",
++      "int summary",
++      "cse"
++    ]
++  },
++  "Q": {
++    "name": "Q Branch (Logistics & Supplies)",
++    "keywords": [
++      "ration",
++      "supplies",
++      "ammunition",
++      "ordnance",
++      "clothing",
++      "vehicle",
++      "transport",
++      "fuel",
++      "pol",
++      "stores",
++      "equipment",
++      "repair",
++      "maintenance",
++      "accommodation",
++      "works",
++      "barrack",
++      "procurement",
++      "purchase",
++      "indent",
++      "demand",
++      "stock",
++      "condemnation",
++      "movement",
++      "weapon spares",
++      "furniture",
++      "veh",
++      "vehs",
++      "mt",
++      "fol",
++      "amn",
++      "ammn",
++      "eqpt",
++      "clo",
++      "accn",
++      "log",
++      "spares"
++    ]
++  }
++}
+\ No newline at end of file
+diff --git a/dak_router.py b/dak_router.py
+index 6300dae..26058f6 100644
+--- a/dak_router.py
++++ b/dak_router.py
+@@ -9,7 +9,8 @@ from datetime import datetime
+ from pathlib import Path
+ 
+ from database import get_email_details, get_session
+-from models import DakTriage, FileAction, FileDraft
++from draft_guard import clean_sender
++from models import DakTriage, Email, FileAction, FileDraft
+ from workflow import list_active_users, route_uploaded_email
+ 
+ RULES_PATH = Path(__file__).with_name("branch_rules.json")
+@@ -44,7 +45,7 @@ def classify_branch(letter_no, subject, body):
+             why.append("subject: " + ", ".join(in_subject))
+         if in_body:
+             why.append("body: " + ", ".join(in_body[:4]))
+-        if code in parts:
++        if any(re.fullmatch(rf"N?{code}\d?", part) for part in parts):
+             score += 4
+             why.append(f"letter number carries /{code}")
+         scores[code], reasons[code] = score, why
+@@ -56,9 +57,17 @@ def classify_branch(letter_no, subject, body):
+     return ranked[0], "High" if best - second >= 4 else "Medium", reasons[ranked[0]]
+ 
+ 
++def filename_title(filename):
++    """Words from a file name, splitting out known terms from run-together text."""
++    title = re.sub(r"[_\-\[\]().\d]+", " ", filename.rsplit(".", 1)[0])
++    terms = {w for rule in load_rules().values() for w in rule["keywords"] if len(w) >= 4}
++    pattern = "|".join(sorted(map(re.escape, terms), key=len, reverse=True))
++    return re.sub(rf"({pattern})s?", r" \g<0> ", title, flags=re.I)
++
++
+ def originator(sender):
+     """Clean the originator block the parser found above the letter number."""
+-    parts = [p.strip() for p in (sender or "").split(",")]
++    parts = [p.strip() for p in clean_sender(sender).split(",")]
+     parts = [p for p in parts if p and not NOISE.match(p)]
+     parts = [re.sub(r"^from\s*[:\-]\s*", "", p, flags=re.I) for p in parts]
+     return ", ".join(parts) or NOT_IDENTIFIED
+@@ -91,7 +100,9 @@ def triage_email(email_id, actor_user_id, draft=True, redraft=False):
+     if not details:
+         raise ValueError("The letter could not be found.")
+     letter_no = None if details["letter_no"] == "Unknown" else details["letter_no"]
+-    branch, confidence, reasons = classify_branch(letter_no, details["subject"], details["body"])
++    # With no subject, the file name is the next best description of the letter.
++    title = details["subject"] or filename_title(details["source_filename"])
++    branch, confidence, reasons = classify_branch(letter_no, title, details["body"])
+     user = suggest_recipient(branch, list_active_users(exclude_user_id=actor_user_id))
+     old = get_triage(email_id) or {}
+     text, error = old.get("draft"), old.get("draft_error")
+@@ -103,7 +114,7 @@ def triage_email(email_id, actor_user_id, draft=True, redraft=False):
+             if source.get("draft_warnings"):
+                 error = "Removed unverified text: " + " | ".join(source["draft_warnings"])
+         except RuntimeError as exc:
+-            error = f"Draft not created: {exc}"
++            text, error = None, f"Draft not created: {exc}"
+     with get_session() as db:
+         row = db.get(DakTriage, email_id) or DakTriage(email_id=email_id)
+         row.branch, row.confidence, row.reasons = branch, confidence, "; ".join(reasons)
+@@ -116,6 +127,19 @@ def triage_email(email_id, actor_user_id, draft=True, redraft=False):
+     return get_triage(email_id)
+ 
+ 
++def correct_fields(email_id, sender, letter_no, date, subject):
++    """Save the values a person read off the original letter."""
++    values = {"sender": sender, "letter_no": letter_no, "date": date, "subject": subject}
++    with get_session() as db:
++        email = db.get(Email, email_id)
++        number = letter_no.strip()
++        if number and db.query(Email).filter(Email.letter_no == number, Email.email_id != email_id).first():
++            raise ValueError(f"Another letter already has the number {number}.")
++        for name, value in values.items():
++            setattr(email, name, value.strip() or None)
++        db.commit()
++
++
+ def confirm_and_send(email_id, actor_user_id, recipient_user_id, branch, draft_text):
+     """Mark the letter to the chosen account and attach the reviewed draft."""
+     if branch not in load_rules():
+diff --git a/draft_guard.py b/draft_guard.py
+index ae8825d..d122822 100644
+--- a/draft_guard.py
++++ b/draft_guard.py
+@@ -11,6 +11,18 @@ MONTH = re.compile(r"\b(?:jan|feb|mar(?!ch(?:ing)?\b)|apr|june?|july?|aug|sep|oc
+ EXTRA_BLOCK = re.compile(r"^(?:copy[ -]to|to|from|ref(?:erence)?|sub(?:ject)?|signature|encl(?:osures?)?)\b", re.I)
+ 
+ 
++NUMBERED = re.compile(r"^\s*\d+(?:\s*\.\s*\d+)*\s*[.)]?\s")
++REF_LINE = re.compile(r"\b(?:ref(?:erence)?|letter\s+no|this\s+hq)\b", re.I)
++
++
++def clean_sender(sender):
++    """Return the originator block, or "" if the parser picked up body text."""
++    parts = [p.strip() for p in (sender or "").split(",") if p.strip()]
++    if any(NUMBERED.match(p) or REF_LINE.search(p) for p in parts):
++        return ""
++    return ", ".join(parts)
++
++
+ def _strip_numbering(text):
+     return re.sub(r"(?m)^\s*\d+[.)]\s+", "", text or "")
+ 
+@@ -42,7 +54,9 @@ def filter_body(model_text, source):
+             dropped.append(line)
+             continue
+         for sentence in re.split(r"(?<=[.!?])\s+", line):
+-            (dropped if _problem(sentence, source) else kept).append(sentence)
++            # Only code may cite letters; OCR-damaged numbers must not be copied.
++            bad = REF_LINE.search(sentence) or _problem(sentence, source)
++            (dropped if bad else kept).append(sentence)
+     return kept, dropped
+ 
+ 
+diff --git a/test_dak_router.py b/test_dak_router.py
+index 6aea103..155b615 100644
+--- a/test_dak_router.py
++++ b/test_dak_router.py
+@@ -1,4 +1,4 @@
+-from dak_router import classify_branch, originator, suggest_recipient
++from dak_router import classify_branch, filename_title, originator, suggest_recipient
+ 
+ 
+ def test_each_branch():
+@@ -21,3 +21,17 @@ def test_recipient_must_be_unambiguous():
+              {"user_id": 2, "section": "Q", "appointment": "DAQMG"}]
+     assert suggest_recipient("Q", users)["user_id"] == 2
+     assert suggest_recipient("A", users) is None
++
++
++def test_reference_list_is_not_a_sender():
++    junk = "1 . Ref fwg, 1.1. This HQ letter No 7012/Q2 dt 23 Dec 2025."
++    assert originator(junk).startswith("Not identified")
++
++
++def test_abbreviations_and_q2_suffix():
++    assert classify_branch("7012/101/Q2", "ATT OF VEHS", "")[0] == "Q"
++
++
++def test_run_together_file_name_still_scores():
++    name = "03ATTOFVEHSFORTHEPDFROM01JAN2026_Q2_searchable.pdf"
++    assert classify_branch(None, filename_title(name), "")[0] == "Q"
+diff --git a/triage_ui.py b/triage_ui.py
+index 4ab50d1..1848e20 100644
+--- a/triage_ui.py
++++ b/triage_ui.py
+@@ -1,7 +1,8 @@
+ """Review panel for automatic letter triage."""
+ import streamlit as st
+ 
+-from dak_router import confirm_and_send, get_triage, load_rules, triage_email
++from dak_router import confirm_and_send, correct_fields, get_triage, load_rules, triage_email
++from database import get_email_details
+ from reply_document import build_reply_docx
+ from workflow import list_active_users
+ 
+@@ -23,6 +24,21 @@ def render_triage(documents, user_id):
+                     f"Addressed to  : {item['addressed_to']}\n"
+                     f"Reply goes to : {item['received_from']}\n"
+                     f"Confidence    : {item['confidence']} ({item['reasons']})")
++            details = get_email_details(eid)
++            number = "" if details["letter_no"] == "Unknown" else details["letter_no"]
++            with st.form(f"triage_fix_{eid}"):
++                st.caption("Check against the original. Scans are often misread.")
++                sender = st.text_input("Received from (comma-separated lines)", details["sender"])
++                letter_no = st.text_input("Letter number", number)
++                date = st.text_input("Date", details["date"])
++                subject = st.text_input("Subject", details["subject"])
++                if st.form_submit_button("Save corrections and redraft"):
++                    try:
++                        correct_fields(eid, sender, letter_no, date, subject)
++                        triage_email(eid, user_id, redraft=True)
++                        st.rerun()
++                    except ValueError as error:
++                        st.error(str(error))
+             codes = list(rules)
+             branch = st.selectbox(
+                 "Branch", codes,

@@ -52,6 +52,20 @@ class RelationshipTests(unittest.TestCase):
         self.assertEqual(links[0].target_email_id, self.target_id)
         session.close()
 
+    def test_reference_refresh_scans_only_bodies_that_can_mention_new_number(self):
+        session = self.test_session()
+        session.add_all([
+            EmailBody(email_id=self.target_id, body="Unrelated text only"),
+            EmailBody(email_id=self.source_id, body="Ref: 1000/5/GS(Ops) dated 1 Jan 2026"),
+        ])
+        session.commit()
+        session.close()
+
+        filtered = database.list_email_reference_texts(["1000/5/GS(Ops)"])
+        self.assertEqual([item["email_id"] for item in filtered], [self.source_id])
+        self.assertEqual(database.list_email_reference_texts(["9999/9/X"]), [])
+        self.assertEqual(len(database.list_email_reference_texts()), 2)
+
     def test_subject_search_is_partial_and_case_insensitive(self):
         results = database.search_emails_by_subject("MEDICAL grant")
         self.assertEqual(len(results), 1)

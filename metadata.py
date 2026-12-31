@@ -15,8 +15,27 @@ NUMERIC_DATE_PATTERN = r"(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|1[0-2])[-/.]\d{
 REFERENCE_VALUE = r"[A-Z0-9][A-Z0-9 ._()\-]*(?:\s*/\s*[A-Z0-9][A-Z0-9 ._()\-]*)+"
 
 
+LIST_ITEM = re.compile(r"^\s*\d{1,2}(?:\.\d+)*\s*[.)]\s+")
+REFERENCE_LINE = re.compile(
+    r"^\s*(?:in\s+ref(?:erence)?\s+to|ref(?:erence)?\b|this\s+hq\s+letter\b|"
+    r"letter\s+no\b|your\s+letter\b|your\s+ref\b)",
+    re.I,
+)
+NOISE_LINE = re.compile(r"^(?:tele|tel|fax|e-?mail|through|secret|confidential|restricted|unclassified|by\s+(?:hand|post|sds))\b", re.I)
+
+
 def _compact_line(value):
     return re.sub(r"\s+", " ", value).strip(" \t:;-_")
+
+
+def _is_list_item(line):
+    return bool(LIST_ITEM.match(line))
+
+
+def _is_reference_line(line):
+    """True for numbered lists and lines that quote another letter's reference."""
+    stripped = LIST_ITEM.sub("", line, count=1)
+    return bool(LIST_ITEM.match(line) or REFERENCE_LINE.match(stripped))
 
 
 def _normalise_letter_number(value):
@@ -97,7 +116,7 @@ class MetadataExtractor:
         # Prefer the first unreferenced header value before `dt`, even when OCR
         # damages the handwritten day that follows it.
         for index, line in enumerate(lines[:20]):
-            if re.search(r"\b(?:ref|reference|letter\s+no)\b", line, re.I):
+            if _is_list_item(line) or re.search(r"\b(?:ref|reference|letter\s+no)\b", line, re.I):
                 continue
             dt_marker = re.search(r"\b(?:dt|dated|date)\b", line, re.I)
             if dt_marker and "/" in line[:dt_marker.start()]:
@@ -108,6 +127,8 @@ class MetadataExtractor:
         # Check damaged/partial dates before later perfectly readable dates.
         # Otherwise an attachment on page two can win over the primary header.
         for index, line in enumerate(lines[:35]):
+            if _is_list_item(line):
+                continue
             partial_date = re.search(rf"(?<!\d){PARTIAL_DATE_PATTERN}", line, re.I)
             if not partial_date or re.search(r"\b(?:ref|reference|letter\s+no)\b", line, re.I):
                 continue
@@ -124,6 +145,8 @@ class MetadataExtractor:
                 return _normalise_letter_number(first_token.group(0)), index
 
         for index, line in enumerate(lines[:35]):
+            if _is_list_item(line) or re.search(r"\bref(?:erence)?\b", line, re.I):
+                continue
             date_match = re.search(rf"(?<!\d){DATE_PATTERN}", line, re.I)
             if date_match:
                 prefix = line[:date_match.start()]
@@ -227,9 +250,22 @@ class MetadataExtractor:
     def _extract_sender(lines, letter_index):
         if letter_index is None:
             return None
-        candidates = lines[max(0, letter_index - 6):letter_index]
-        candidates = [line for line in candidates if not re.match(r"^(?:tele|fax|e-?mail|through)\b", line, re.I)]
-        return ", ".join(candidates[-4:]) or None
+        # The sender block sits above the letter number. Numbered reference
+        # lists and quoted references must never be accepted as the sender.
+        candidates = []
+        for line in lines[:letter_index]:
+            if _is_list_item(line) or REFERENCE_LINE.match(line):
+                if candidates:
+                    break
+                continue
+            if NOISE_LINE.match(line):
+                continue
+            candidates.append(line)
+        sender = ", ".join(candidates[-4:]) or None
+        if sender:
+            # Common OCR confusion in the scanner's contact block.
+            sender = re.sub(r"\b(?:c[l1i]o|cio)\s+(\d{2,3}\s*APO)\b", r"c/o \1", sender, flags=re.I)
+        return sender
 
     @staticmethod
     def _extract_receiver(lines, letter_index, subject_index):

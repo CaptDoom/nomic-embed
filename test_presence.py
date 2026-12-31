@@ -116,34 +116,42 @@ class PresenceTests(unittest.TestCase):
     def test_saved_letter_send_is_only_in_explore_and_search_filters(self):
         from pathlib import Path
         from streamlit.testing.v1 import AppTest
-        letters = [dict(email_id=1, letter_no="ABC/1", subject="Training"),
-                   dict(email_id=2, letter_no="XYZ/2", subject="Medical advance")]
+        import explore_ui
+        letters = [
+            dict(key="letter:1", email_id=1, letter_no="ABC/1", subject="Training"),
+            dict(key="letter:2", email_id=2, letter_no="XYZ/2", subject="Medical advance"),
+        ]
         details = dict(letter_no="ABC/1", subject="Training", date="", sender="", receiver="",
                        body="Body", related=[], logs=[])
+        seen = []
+
+        def fake_picker(rows, key, recipients=None):
+            seen.append([row["letter_no"] for row in rows])
+            return None
+
         app = AppTest.from_file(str(Path(__file__).parent / "ui.py"), default_timeout=20)
         app.session_state["authenticated_user_id"] = 1
         app.session_state["authenticated_username"] = "user1"
         app.session_state["presence_token"] = self.token
         with patch.object(database, "create_database"), \
-             patch.object(database, "list_emails", return_value=letters), \
-             patch.object(database, "get_email_details", return_value=details), \
-             patch("ai_summary.summarise_letter", return_value="Selected letter summary") as summarise:
+             patch.object(explore_ui, "mailbox_lists", return_value={"all": letters, "inbox": [], "sent": []}), \
+             patch.object(explore_ui, "pick_letter", side_effect=fake_picker), \
+             patch.object(database, "get_email_details", return_value=details):
             app.run()
             self.assertEqual(len(app.exception), 0)
             upload, explore, _ = app.tabs
-            heading = "### Send a letter from the saved database"
-            self.assertFalse(any(m.value == heading for m in upload.markdown))
-            self.assertTrue(any(m.value == heading for m in explore.markdown))
+            label = "Search saved letters by subject or letter number"
+            self.assertFalse(any(t.label == label for t in upload.text_input))
+            self.assertTrue(any(t.label == label for t in explore.text_input))
+            self.assertEqual(seen[-1], ["ABC/1", "XYZ/2"])
             app.text_input(key="explore_letter_search").set_value("medical").run()
             self.assertEqual(len(app.exception), 0)
-            selector = next(s for s in app.selectbox if s.label == "Select a letter to inspect and send")
-            self.assertEqual(len(selector.options), 1)
-            self.assertIn("XYZ/2", selector.options[0])
-            app.button(key="fast_summary_2").click().run()
-            summarise.assert_called_with(2)
-            self.assertTrue(any(t.value == "Selected letter summary" for t in app.text))
+            self.assertEqual(seen[-1], ["XYZ/2"])
+            calls = len(seen)
             app.text_input(key="explore_letter_search").set_value("no match").run()
             self.assertEqual(len(app.exception), 0)
+            self.assertEqual(len(seen), calls)
+            self.assertTrue(any("No matching letters found" in str(i.value) for i in app.info))
             self.assertTrue(any(s.value == "Find and view original letters" for s in app.subheader))
 
 

@@ -9,8 +9,6 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from app import ingest_email_files
-from ask import generate_reply_report
-from ai_summary import summarise_letter, VERSION as SUMMARY_VERSION
 from summary_display import summary_for_display
 from search import search_letters
 from auth import (
@@ -25,19 +23,14 @@ from database import (
     create_database,
     get_email_details,
     get_reference_chain_by_letter_no,
-    list_emails,
     find_saved_uploads,
-    search_emails_by_subject,
 )
 from embeddings import build_embeddings
 from pdf_ocr import is_pdf_encrypted, make_pdf_searchable, searchable_path
 from reply_document import build_reply_docx
+from triage_ui import render_triage
 from draft_editor import render_draft_editor
-from workflow import (
-    distribute_saved_email,
-    list_active_users,
-    route_uploaded_email,
-)
+from workflow import route_uploaded_email
 from workflow_ui import render_file_tracking
 from presence import heartbeat, logout
 from presence_ui import render_profile, render_activity
@@ -420,54 +413,6 @@ def filter_saved_letters(letters, query):
     ]
 
 
-def render_saved_letter_sender(saved_letter):
-    """Send only the letter selected in Explore, without a second selector."""
-    st.markdown("### Send a letter from the saved database")
-    st.caption(f"Selected: {saved_letter['letter_no']} — {saved_letter['subject'] or 'No subject'}")
-    saved_recipients = list_active_users(
-        exclude_user_id=st.session_state["authenticated_user_id"]
-    )
-    if saved_recipients:
-        st.caption(
-            "Press an appointment once to send the letter immediately. "
-            "Press additional appointments to send them independent copies."
-        )
-        saved_recipient_columns = st.columns(min(3, len(saved_recipients)))
-        for index, recipient in enumerate(saved_recipients):
-            if saved_recipient_columns[
-                index % len(saved_recipient_columns)
-            ].button(
-                (
-                    f"{recipient['appointment']}\n\n"
-                    f"{recipient['display_name']} · {recipient['section']}"
-                ),
-                key=(
-                    f"send_saved_{saved_letter['email_id']}_"
-                    f"{recipient['user_id']}"
-                ),
-                use_container_width=True,
-            ):
-                try:
-                    sent, skipped = distribute_saved_email(
-                        saved_letter["email_id"],
-                        st.session_state["authenticated_user_id"],
-                        [recipient["user_id"]],
-                    )
-                    if sent:
-                        st.success(
-                            f"Letter sent to {recipient['appointment']} "
-                            f"({recipient['display_name']}) as file "
-                            f"#{sent[0]['case_id']}."
-                        )
-                    elif skipped:
-                        st.warning(
-                            "This letter has already been sent to that appointment."
-                        )
-                except Exception as error:
-                    st.error(str(error))
-    else:
-        st.warning("No other active appointment account is available.")
-
 
 def render_workspace():
     show_system_title()
@@ -483,7 +428,6 @@ def render_workspace():
 
     with upload_tab:
         st.subheader("Upload and send letters")
-        summary_language = st.radio("Summary language", ["English", "Hinglish"], horizontal=True, key="upload_summary_language")
         uploader_version = st.session_state.get("uploader_version", 0)
         files = st.file_uploader(
             "Choose DOCX, DOC, PDF, JPG, or JPEG files",
@@ -524,7 +468,6 @@ def render_workspace():
                         })
 
                 uploaded_documents = []
-                progress.write("Creating AI summaries of the uploaded letters...")
                 uploaded_names = set(saved + existing)
                 documents = {item["email_id"]: item for item in result.get("processed_documents", [])}
                 for item in find_saved_uploads([UPLOAD_DIR / name for name in existing]):
@@ -544,8 +487,6 @@ def render_workspace():
                         "filename": document["filename"],
                         "letter_no": details["letter_no"],
                         "subject": details["subject"] or "No subject",
-                        "ai_summary": safe_letter_summary(document["email_id"], summary_language),
-                        "summary_version": SUMMARY_VERSION + ":details-v1:" + summary_language,
                         "reply_download_name": (
                             f"{safe_stem or 'letter'}_draft_reply.docx"
                         ),
@@ -597,116 +538,7 @@ def render_workspace():
 
             uploaded_documents = previous_result.get("uploaded_documents", [])
             if uploaded_documents:
-                st.markdown("### AI summaries of uploaded letters")
-                for document in uploaded_documents:
-                    if document.get("summary_version") != SUMMARY_VERSION + ":details-v1:" + summary_language:
-                        refreshed = get_email_details(document["email_id"])
-                        if refreshed:
-                            document["subject"] = refreshed["subject"] or "No subject"
-                            document["letter_no"] = refreshed["letter_no"]
-                        document["ai_summary"] = safe_letter_summary(document["email_id"], summary_language)
-                        document["summary_version"] = SUMMARY_VERSION + ":details-v1:" + summary_language
-                    with st.expander(f"{document['subject']} — {document['letter_no']}", expanded=True):
-                        st.text(document.get("ai_summary") or "Summary is not available. Retry from Explore Letters.")
-                st.markdown("#### Send letter to appointment")
-                uploaded_options = {
-                    (
-                        f"{item['subject']} | {item['letter_no']} | "
-                        f"{item['filename']}"
-                    ): item
-                    for item in uploaded_documents
-                }
-                selected_upload_label = next(iter(uploaded_options)) if len(uploaded_options) == 1 else st.selectbox(
-                    "Choose which uploaded letter to send", uploaded_options,
-                    key="selected_uploaded_letter_action")
-                selected_upload = uploaded_options[selected_upload_label]
-
-                recipients = list_active_users(
-                    exclude_user_id=st.session_state["authenticated_user_id"]
-                )
-                if recipients:
-                    st.caption(
-                        "Select the appointment that should receive this letter. "
-                        "Every active account is shown below."
-                    )
-                    recipient_columns = st.columns(min(3, len(recipients)))
-                    for index, recipient in enumerate(recipients):
-                        button_label = (
-                            f"{recipient['appointment']}\n\n"
-                            f"{recipient['display_name']} · {recipient['section']}"
-                        )
-                        if recipient_columns[index % len(recipient_columns)].button(
-                            button_label,
-                            key=(
-                                f"route_upload_{selected_upload['email_id']}_"
-                                f"{recipient['user_id']}"
-                            ),
-                            use_container_width=True,
-                        ):
-                            try:
-                                case_id = route_uploaded_email(
-                                    selected_upload["email_id"],
-                                    st.session_state["authenticated_user_id"],
-                                    recipient["user_id"],
-                                )
-                                st.success(
-                                    f"Letter sent to {recipient['appointment']} "
-                                    f"({recipient['display_name']}) as file #{case_id}."
-                                )
-                            except Exception as error:
-                                st.error(str(error))
-
-                else:
-                    st.warning(
-                        "Create another active account with an appointment before "
-                        "sending this letter."
-                    )
-
-                if st.button(
-                    "Create draft reply",
-                    key=f"upload_reply_{selected_upload['email_id']}",
-                    use_container_width=True,
-                ):
-                    outputs = previous_result.setdefault("generated_outputs", [])
-                    output = next(
-                        (
-                            item for item in outputs
-                            if item["email_id"] == selected_upload["email_id"]
-                        ),
-                        None,
-                    )
-                    if output is None:
-                        output = dict(selected_upload)
-                        outputs.append(output)
-                    output.pop("reply_error", None)
-                    try:
-                        with st.spinner("Creating the formatted draft reply..."):
-                            output["reply"], _ = generate_reply_report(
-                                selected_upload["email_id"]
-                            )
-                            output["reply_docx"] = build_reply_docx(output["reply"])
-                    except RuntimeError as error:
-                        output["reply_error"] = str(error)
-                    st.rerun()
-
-            generated_outputs = [
-                item for item in previous_result.get("generated_outputs", [])
-                if item.get("reply") or item.get("reply_error")
-            ]
-            if generated_outputs:
-                st.markdown("### Generated outputs")
-                st.caption(
-                    "AI-generated draft replies should be reviewed before use."
-                )
-                for item in generated_outputs:
-                    with st.expander(
-                        f"{item['subject']} - {item['letter_no']}",
-                        expanded=True,
-                    ):
-                        if item.get("reply"):
-                            render_draft_editor(item)
-                        if item.get("reply_error"):
-                            st.warning("Draft reply: " + item["reply_error"])
+                render_triage(uploaded_documents, st.session_state["authenticated_user_id"])
 
 
     with explore_tab:

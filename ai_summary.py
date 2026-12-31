@@ -257,13 +257,7 @@ def summarise_letter(email_id):
         if cached:
             return cached.summary
     # Do not hold the read transaction open during slow model inference.
-    if source_stamp:
-        from extractor import EmailExtractor
-        try:
-            # Recover full selectable source text for older records, without rerunning OCR.
-            data["body"] = EmailExtractor().read_file(str(source))
-        except Exception:
-            raise RuntimeError("Could not read the original letter reliably. Check its file before summarising.")
+    # Reuse the stored letter body; never repeat OCR or file extraction here.
     summary = generate_ai_summary(**data)
     with get_session() as db:
         db.execute(insert(SummaryCache).values(email_id=email_id, model=key, summary=summary)
