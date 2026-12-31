@@ -39,7 +39,7 @@ def render_triage(documents, user_id):
                 subject = st.text_input("Subject", details["subject"])
                 if st.form_submit_button("Save corrections and redraft"):
                     try:
-                        correct_fields(eid, sender, letter_no, date, subject)
+                        correct_fields(eid, sender, letter_no, date, subject, actor_user_id=user_id)
                         triage_email(eid, user_id, redraft=True)
                         st.rerun()
                     except ValueError as error:

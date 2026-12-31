@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 import requests
 
+from access import require_active_user, require_recipient
 from ask import CHAT_MODEL, OLLAMA_CHAT_URL
 from database import get_email_details, get_session
 from models import (
@@ -26,6 +27,9 @@ def list_active_users(exclude_user_id=None):
     try:
         query = session.query(User).filter(User.is_active == 1)
         if exclude_user_id is not None:
+            actor = session.get(User, exclude_user_id)
+            if actor:
+                query = query.filter(User.office_key == actor.office_key)
             query = query.filter(User.user_id != exclude_user_id)
         return [
             {
@@ -115,6 +119,8 @@ def create_case(receipt_no, subject, description, source_type, creator_user_id, 
     receipt_no = (receipt_no or "").strip() or f"R-{datetime.utcnow():%Y%m%d}-{uuid4().hex}"
     session = get_session()
     try:
+        actor = require_active_user(session, creator_user_id)
+        require_recipient(session, actor, holder_user_id)
         if session.query(FileCase.case_id).filter(FileCase.receipt_no == receipt_no).first():
             raise ValueError(
                 f"Receipt number '{receipt_no}' already exists. Enter a different number "
@@ -161,6 +167,8 @@ def create_case(receipt_no, subject, description, source_type, creator_user_id, 
 
 def _route_in_session(session, email_id, creator_user_id, holder_user_id):
     """Create and route one electronic file inside an open transaction."""
+    creator = require_active_user(session, creator_user_id)
+    require_recipient(session, creator, holder_user_id)
     existing = (
         session.query(FileCase)
         .join(FileAction, FileAction.case_id == FileCase.case_id)
@@ -265,6 +273,8 @@ def send_saved_email(email_id, actor_user_id, recipient_user_id):
     """Route a saved letter initially, or forward its existing electronic file."""
     session = get_session()
     try:
+        actor = require_active_user(session, actor_user_id)
+        require_recipient(session, actor, recipient_user_id)
         existing = (
             session.query(FileCase)
             .filter(FileCase.email_id == email_id)
@@ -311,8 +321,8 @@ def list_cases(user_id, view="inbox"):
     session = get_session()
     try:
         query = session.query(FileCase)
-        user = session.query(User).filter(User.user_id == user_id).first()
-        is_admin = bool(user and user.role == "ADMIN")
+        user = require_active_user(session, user_id)
+        is_admin = bool(user and user.role in {"ADMIN", "SUPER_ADMIN"})
         if view == "inbox":
             query = query.filter(
                 FileCase.current_holder_user_id == user_id,
@@ -404,6 +414,7 @@ def update_file_classification(case_id, actor_user_id, primary_head, secondary_h
         raise ValueError("Primary file head is required.")
     session = get_session()
     try:
+        require_active_user(session, actor_user_id)
         case = session.query(FileCase).filter(FileCase.case_id == case_id).one()
         if case.current_holder_user_id != actor_user_id:
             raise PermissionError("Only the current holder can classify this file.")
@@ -425,6 +436,7 @@ def update_file_classification(case_id, actor_user_id, primary_head, secondary_h
 def attach_receipt(case_id, email_id, actor_user_id):
     session = get_session()
     try:
+        require_active_user(session, actor_user_id)
         case = session.query(FileCase).filter(FileCase.case_id == case_id).one()
         if case.current_holder_user_id != actor_user_id:
             raise PermissionError("Only the current holder can attach correspondence.")
@@ -447,6 +459,7 @@ def add_note(case_id, author_user_id, content, confirm=False):
         raise ValueError("Note content cannot be empty.")
     session = get_session()
     try:
+        require_active_user(session, author_user_id)
         case = session.query(FileCase).filter(FileCase.case_id == case_id).one()
         if case.current_holder_user_id != author_user_id:
             raise PermissionError("Only the current holder can add a note.")
@@ -472,8 +485,8 @@ def set_case_lifecycle(case_id, actor_user_id, state, reason=""):
     session = get_session()
     try:
         case = session.query(FileCase).filter(FileCase.case_id == case_id).one()
-        actor = session.query(User).filter(User.user_id == actor_user_id).one()
-        if actor.role != "ADMIN" and case.created_by_user_id != actor_user_id and case.current_holder_user_id != actor_user_id:
+        actor = require_active_user(session, actor_user_id)
+        if actor.role not in {"ADMIN", "SUPER_ADMIN"} and case.created_by_user_id != actor_user_id and case.current_holder_user_id != actor_user_id:
             raise PermissionError("Only the creator or current holder can change lifecycle state.")
         case.lifecycle_state = state
         case.closed_at = datetime.utcnow() if state == "CLOSED" else None
@@ -492,6 +505,7 @@ def dispatch_latest_draft(case_id, actor_user_id, dispatch_no, mode, addressee, 
         raise ValueError("Dispatch number and addressee are required.")
     session = get_session()
     try:
+        require_active_user(session, actor_user_id)
         case = session.query(FileCase).filter(FileCase.case_id == case_id).one()
         if case.current_holder_user_id != actor_user_id:
             raise PermissionError("Only the current holder can dispatch this file.")
@@ -532,6 +546,7 @@ def delete_case(case_id, actor_user_id):
     """Delete one electronic file copy; preserve its uploaded source letter."""
     session = get_session()
     try:
+        require_active_user(session, actor_user_id)
         case = session.query(FileCase).filter(FileCase.case_id == case_id).first()
         if not case:
             raise ValueError("The electronic file was not found.")
@@ -566,6 +581,7 @@ def delete_cases(case_ids, actor_user_id):
 
     session = get_session()
     try:
+        require_active_user(session, actor_user_id)
         cases = session.query(FileCase).filter(FileCase.case_id.in_(unique_ids)).all()
         if len(cases) != len(unique_ids):
             raise ValueError("One or more selected electronic files were not found.")
@@ -600,6 +616,7 @@ def save_draft(case_id, author_user_id, draft_type, content):
         raise ValueError("Draft content cannot be empty.")
     session = get_session()
     try:
+        require_active_user(session, author_user_id)
         case = session.query(FileCase).filter(FileCase.case_id == case_id).one()
         if case.current_holder_user_id != author_user_id:
             raise PermissionError("Only the current file holder can draft on this file.")
@@ -626,11 +643,13 @@ def act_on_case(case_id, actor_user_id, action, remarks="", to_user_id=None):
         raise ValueError("Reasons are required when returning or rejecting a file.")
     session = get_session()
     try:
+        actor = require_active_user(session, actor_user_id)
         case = session.query(FileCase).filter(FileCase.case_id == case_id).one()
         if case.current_holder_user_id != actor_user_id:
             raise PermissionError("Only the current file holder can act on this file.")
         previous_holder = case.current_holder_user_id
         if action in {"FORWARD", "RETURN"}:
+            require_recipient(session, actor, to_user_id)
             latest_draft = session.query(FileDraft).filter(
                 FileDraft.case_id == case_id
             ).order_by(FileDraft.updated_at.desc()).first()
@@ -658,13 +677,13 @@ def act_on_case(case_id, actor_user_id, action, remarks="", to_user_id=None):
 def sign_latest_draft(case_id, signer_user_id):
     session = get_session()
     try:
+        user = require_active_user(session, signer_user_id)
         case = session.query(FileCase).filter(FileCase.case_id == case_id).one()
         if case.current_holder_user_id != signer_user_id:
             raise PermissionError("Only the current file holder can sign this file.")
         draft = session.query(FileDraft).filter(FileDraft.case_id == case_id).order_by(FileDraft.updated_at.desc()).first()
         if not draft:
             raise ValueError("Create a draft before signing.")
-        user = session.query(User).filter(User.user_id == signer_user_id).one()
         digest = hashlib.sha256(draft.content.encode("utf-8")).hexdigest()
         session.add(DigitalSignature(case_id=case_id, draft_id=draft.draft_id, signer_user_id=signer_user_id, signer_name=user.display_name or user.username, signer_appointment=user.appointment, content_digest=digest))
         session.add(FileAction(case_id=case_id, actor_user_id=signer_user_id, action="SIGN", remarks=f"Draft signed; SHA-256 {digest[:12]}…"))

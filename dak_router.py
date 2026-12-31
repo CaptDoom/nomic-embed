@@ -8,6 +8,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from access import require_active_user
 from database import get_email_details, get_session
 from draft_guard import clean_sender
 from models import DakTriage, Email, FileAction, FileDraft
@@ -96,6 +97,8 @@ def get_triage(email_id):
 
 def triage_email(email_id, actor_user_id, draft=True, redraft=False):
     """Classify one stored letter and, by default, prepare its reply draft."""
+    with get_session() as db:
+        require_active_user(db, actor_user_id)
     details = get_email_details(email_id)
     if not details:
         raise ValueError("The letter could not be found.")
@@ -110,7 +113,7 @@ def triage_email(email_id, actor_user_id, draft=True, redraft=False):
         error = None
         try:
             from ask import generate_reply_report
-            text, source = generate_reply_report(email_id)
+            text, source = generate_reply_report(email_id, actor_user_id=actor_user_id)
             if source.get("draft_warnings"):
                 error = "Removed unverified text: " + " | ".join(source["draft_warnings"])
         except RuntimeError as exc:
@@ -128,10 +131,12 @@ def triage_email(email_id, actor_user_id, draft=True, redraft=False):
     return get_triage(email_id)
 
 
-def correct_fields(email_id, sender, letter_no, date, subject):
+def correct_fields(email_id, sender, letter_no, date, subject, actor_user_id=None):
     """Save the values a person read off the original letter."""
     values = {"sender": sender, "letter_no": letter_no, "date": date, "subject": subject}
     with get_session() as db:
+        if actor_user_id is not None:
+            require_active_user(db, actor_user_id)
         email = db.get(Email, email_id)
         number = letter_no.strip()
         if number and db.query(Email).filter(Email.letter_no == number, Email.email_id != email_id).first():
@@ -159,6 +164,7 @@ def confirm_and_send(email_id, actor_user_id, recipient_user_id, branch, draft_t
     with get_session() as db:
         try:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            require_active_user(db, actor_user_id)
             for recipient in recipients:
                 case_ids.append(_route_in_session(db, email_id, actor_user_id, recipient))
             row = db.get(DakTriage, email_id) or DakTriage(email_id=email_id)

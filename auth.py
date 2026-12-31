@@ -115,7 +115,7 @@ def create_account(
         raise ValueError("Section/branch is required for official file routing.")
     session = get_session()
     try:
-        is_first_account = session.query(User).count() == 0
+        # Public registration never grants an administrator role.
         user = User(
             username=clean_username,
             username_key=_username_key(clean_username),
@@ -125,7 +125,7 @@ def create_account(
             display_name=(display_name or clean_username).strip(),
             appointment=appointment.strip(),
             section=section.strip(),
-            role="ADMIN" if is_first_account else "USER",
+            role="USER",
             is_active=1,
         )
         session.add(user)
@@ -141,6 +141,66 @@ def create_account(
     except IntegrityError as error:
         session.rollback()
         raise ValueError("That username already exists. Choose another username.") from error
+    finally:
+        session.close()
+
+
+def provision_super_admin(
+    username,
+    password,
+    security_question,
+    security_answer,
+    display_name=None,
+    appointment=None,
+    section=None,
+    setup_token=None,
+):
+    """Create the first Super Admin only through an owner-controlled setup token.
+
+    The token is read from the local DAAK_SETUP_TOKEN environment variable.
+    This function never promotes an existing account.
+    """
+    expected_token = os.environ.get("DAAK_SETUP_TOKEN", "")
+    if len(expected_token) < 8:
+        raise PermissionError("Super Admin setup is disabled. Set DAAK_SETUP_TOKEN first.")
+    if not hmac.compare_digest((setup_token or "").encode("utf-8"), expected_token.encode("utf-8")):
+        raise PermissionError("Invalid Super Admin setup token.")
+    clean_username = validate_account_input(username, password)
+    normalised_answer = _validate_security_details(security_question, security_answer)
+    if not (appointment or "").strip():
+        raise ValueError("Appointment is required for official file routing.")
+    if not (section or "").strip():
+        raise ValueError("Section/branch is required for official file routing.")
+    session = get_session()
+    try:
+        if session.query(User).filter(User.role.in_(("ADMIN", "SUPER_ADMIN"))).first():
+            raise ValueError("An administrator account already exists.")
+        user = User(
+            username=clean_username,
+            username_key=_username_key(clean_username),
+            password_hash=hash_password(password),
+            security_question=security_question,
+            security_answer_hash=hash_password(normalised_answer),
+            display_name=(display_name or clean_username).strip(),
+            appointment=appointment.strip(),
+            section=section.strip(),
+            role="SUPER_ADMIN",
+            is_active=1,
+        )
+        session.add(user)
+        session.commit()
+        return {
+            "user_id": user.user_id,
+            "username": user.username,
+            "display_name": user.display_name,
+            "role": user.role,
+        }
+    except IntegrityError as error:
+        session.rollback()
+        raise ValueError("That username already exists. Choose another username.") from error
+    except Exception:
+        session.rollback()
+        raise
     finally:
         session.close()
 

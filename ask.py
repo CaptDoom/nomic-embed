@@ -4,7 +4,8 @@ import sys
 
 import requests
 
-from database import get_email_details
+from access import require_active_user
+from database import get_email_details, get_session
 from draft_guard import assemble, clean_sender, filter_body
 from search import retrieve
 
@@ -58,8 +59,11 @@ def generate_answer(question):
     return answer.strip(), matches
 
 
-def generate_reply_report(email_id):
+def generate_reply_report(email_id, actor_user_id=None):
     """Create a reviewable draft reply based only on one selected letter."""
+    if actor_user_id is not None:
+        with get_session() as db:
+            require_active_user(db, actor_user_id)
     details = get_email_details(email_id)
     if not details:
         raise RuntimeError("The selected letter was not found.")
