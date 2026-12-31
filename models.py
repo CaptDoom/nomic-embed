@@ -98,6 +98,23 @@ class SummaryCache(Base):
     email = relationship("Email", back_populates="summaries")
 
 
+class DakTriage(Base):
+    """Branch, originator, recipient suggestion and reply draft for one letter."""
+
+    __tablename__ = "dak_triage"
+
+    email_id = Column(Integer, ForeignKey("emails.email_id", ondelete="CASCADE"), primary_key=True)
+    branch = Column(String(1))
+    confidence = Column(String(10))
+    reasons = Column(Text)
+    received_from = Column(Text)
+    addressed_to = Column(Text)
+    suggested_user_id = Column(Integer, ForeignKey("users.user_id"))
+    draft = Column(Text)
+    draft_error = Column(Text)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
 class User(Base):
     """Authorised local application account."""
 

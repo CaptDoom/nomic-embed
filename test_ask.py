@@ -27,32 +27,26 @@ class AssistantTests(unittest.TestCase):
 
     @patch("ask.requests.post")
     @patch("ask.get_email_details")
-    def test_reply_report_uses_placeholders_instead_of_inventing(self, get_details, post):
+    def test_reply_keeps_reference_and_drops_invented_details(self, get_details, post):
         get_details.return_value = {
-            "email_id": 9,
-            "letter_no": "200/Trg",
-            "date": "16 Apr 2026",
-            "subject": "Training details",
-            "sender": "HQ",
-            "receiver": "Unit",
-            "body": "Forward the requested training details.",
+            "email_id": 9, "letter_no": "2002/2/G", "date": "12 Dec 2026",
+            "subject": "Training exercise", "sender": "HQ 99 Sample Bde", "receiver": "All Units",
+            "body": "1. Units will nominate teams for the training exercise by 20 Jan 2027.",
         }
-        response = Mock()
-        response.json.return_value = {
-            "message": {
-                "content": "DRAFT REPLY\nReply: [TO BE PROVIDED]"
-            }
-        }
-        post.return_value = response
+        post.return_value.json.return_value = {"message": {"content": (
+            "The requirement to nominate teams by 20 Jan 2027 is noted.\n"
+            "1st Battalion Team will attend.\n"
+            "Names will follow by 10 Jan 2027.\n"
+            "Copy to: All Coys"
+        )}}
 
         reply, source = ask.generate_reply_report(9)
 
-        self.assertIn("DRAFT REPLY", reply)
-        self.assertEqual(source["letter_no"], "200/Trg")
-        system_text = post.call_args.kwargs["json"]["messages"][0]["content"]
-        self.assertIn("[TO BE PROVIDED]", system_text)
-        self.assertIn("Never invent", system_text)
-        self.assertIn("mirror its correspondence format", system_text)
+        self.assertIn("No 2002/2/G dated 12 Dec 2026", reply)
+        self.assertIn("is noted", reply)
+        for invented in ("Battalion", "10 Jan", "Copy to"):
+            self.assertNotIn(invented, reply)
+        self.assertEqual(len(source["draft_warnings"]), 3)
 
 
 if __name__ == "__main__":
